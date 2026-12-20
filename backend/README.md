@@ -1,0 +1,375 @@
+﻿# Hospital backend
+
+This guide uses Windows PowerShell, Node.js 22 or newer, PostgreSQL and pgAdmin 4.
+PostgreSQL runs the database. Use pgAdmin to create the database, run SQL and inspect records.
+You can close pgAdmin while the backend runs. Keep the PostgreSQL service running.
+
+## Start the server after the first setup
+
+Open PowerShell in the hospital project folder.
+
+```powershell
+Set-Location .\backend
+npm.cmd run dev
+```
+
+If the terminal is already in `backend`, run only the second command.
+Expect `Server running on port 5000` with the default settings.
+Keep this terminal open. Press Ctrl+C to stop. Use `npm.cmd start` to run without automatic restarts.
+
+**First time here?** Complete steps 1 through 6 before using the shortcut above.
+
+## 1. Install the backend dependencies
+
+Open the hospital project folder in VS Code and select **Terminal > New Terminal**.
+Run these commands in PowerShell. Keep this terminal in the backend folder for the remaining steps.
+
+```powershell
+Set-Location .\backend
+node --version
+npm.cmd --version
+npm.cmd ci
+```
+
+## 2. Connect pgAdmin to local PostgreSQL
+
+1. Open **pgAdmin 4** from the Windows Start menu.
+2. Expand **Servers** in the left sidebar. If **PostgreSQL 18** is listed, double-click it and enter the PostgreSQL password you chose during installation. Skip registration if it connects.
+3. If the local server is missing, right-click **Servers > Register > Server**. Enter these settings and click **Save**.
+
+| Tab | Field | Local value |
+|---|---|---|
+| General | Name | Hospital Local |
+| Connection | Host name/address | localhost |
+| Connection | Port | 5432 |
+| Connection | Maintenance database | postgres |
+| Connection | Username | postgres |
+| Connection | Password | Your PostgreSQL login password |
+
+The server name is a label in pgAdmin. The pgAdmin master password, if requested, is separate from the PostgreSQL login password.
+If you chose another PostgreSQL port or user during installation, use those values here and in step 4.
+
+## 3. Create the hospital database and tables
+
+1. Expand your connected server. Right-click **Databases > Create > Database**.
+2. Enter `hospital` as the database name. Use your PostgreSQL login as the owner and click **Save**.
+3. Right-click **hospital** and select **Query Tool**. Check that the connection shows `hospital` before running SQL.
+4. In the Query Tool, click the folder icon to open [schema.sql](schema.sql) from the backend folder. You can also paste the entire file into the editor.
+5. Run the entire script with **Execute Script** (F5). Check the Messages panel for errors.
+6. Expand **hospital > Schemas > public**, right-click **Tables** and select **Refresh**. You should see 10 tables.
+
+Run the schema only once on an empty database. If `hospital` already exists, check its tables first. Keep existing data intact.
+The current project has no `src/setup.js`, so use the Query Tool for this step.
+
+To verify the selected database and table count, open a fresh Query Tool tab for **hospital** and run
+
+```sql
+SELECT current_database(), count(*) AS table_count
+FROM information_schema.tables
+WHERE table_schema = 'public' AND table_type = 'BASE TABLE';
+```
+
+## 4. Configure backend/.env
+
+Run these commands from the backend terminal. The first preserves an existing file. The second prints a new random JWT secret for the initial setup.
+
+```powershell
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+node -e "console.log(require('node:crypto').randomBytes(48).toString('hex'))"
+```
+
+Open `backend/.env` in VS Code. Replace the placeholders below and save the file.
+
+```dotenv
+PORT=5000
+DATABASE_URL=postgresql://postgres:YOUR_POSTGRES_PASSWORD@localhost:5432/hospital
+JWT_SECRET=PASTE_GENERATED_SECRET_HERE
+```
+
+- Use the PostgreSQL credentials from step 2 in DATABASE_URL. Encode special characters in the URL password, for example `@` becomes `%40` and `#` becomes `%23`. Enter the original password in pgAdmin.
+- JWT_SECRET must contain at least 32 characters. Keep the generated value across restarts.
+- Keep credentials in `.env` only. Never commit it or paste secrets into screenshots.
+
+## 5. Start Express
+
+```powershell
+npm.cmd run dev
+```
+
+Restart the server after changing `.env`. Port 5000 is for the API and port 5432 is for PostgreSQL.
+
+## 6. Verify the API and database connection
+
+Open [GET /api/v1/doctors](http://localhost:5000/api/v1/doctors) in your browser or Postman.
+This public endpoint queries PostgreSQL. A new database should return **200 OK** and `[]` until you add doctors.
+
+To check the admin login in Postman, send **POST** to `http://localhost:5000/api/v1/auth/login`.
+Select **Body > raw > JSON** and enter the credentials of an existing admin. A fresh database has no admin account. Skip this login and step 7 until an admin account is available.
+
+```json
+{
+  "email": "admin@example.com",
+  "password": "YOUR_ACTUAL_ADMIN_PASSWORD",
+  "role": "admin"
+}
+```
+
+Expect **200 OK** with a token, ID and role. See [API.md](API.md) for the remaining endpoints and Postman examples.
+
+## 7. Register a doctor as an admin
+
+Only an active admin can register a doctor. Public registration at `POST /api/v1/auth/register` creates patients only.
+
+1. Log in as an admin using step 6. Copy the returned `token`.
+2. In Postman, create a **POST** request to `http://localhost:5000/api/v1/doctors`.
+3. Under **Authorization > Bearer Token**, paste just the token. Postman adds the `Bearer` prefix.
+4. Choose **Body > raw > JSON** and send the example below with a new email and a private password.
+   Use at least 10 characters and at most 72 UTF-8 bytes for the password.
+
+```json
+{
+  "name": "Dr Meera Rao",
+  "email": "meera.rao@example.com",
+  "password": "REPLACE_WITH_A_PRIVATE_PASSWORD",
+  "specialization": "Cardiology"
+}
+```
+
+Expect **201 Created**. The generated ID will vary.
+
+```json
+{
+  "doctor_id": 1,
+  "name": "Dr Meera Rao",
+  "email": "meera.rao@example.com",
+  "specialization": "Cardiology"
+}
+```
+
+Use `GET /api/v1/doctors` to verify the new entry. The doctor can now log in at
+`POST /api/v1/auth/login` with the registered email, password and `"role": "doctor"`.
+Registration creates the account only. To appear in a day's scheduled doctor list, the doctor or an admin must create a schedule using `POST /api/v1/schedules`.
+
+| Response | What to check |
+|---|---|
+| 400 | Check all four fields and the password length. |
+| 401 | Log in again and use the new token. |
+| 403 | Use an active admin account. Patient and doctor tokens cannot register doctors. |
+| 409 | A doctor already has this email. Check the existing account before retrying. |
+
+## Scheduled doctors and confirmed bookings
+
+**Existing databases only.** Stop the API before updating an older database that uses the pending status.
+Back up the database first. From the backend folder, run this once in PowerShell using your PostgreSQL login.
+
+```powershell
+& "C:\Program Files\PostgreSQL\18\bin\psql.exe" -h localhost -p 5432 -U postgres -d hospital -v ON_ERROR_STOP=1 -f .\confirm-appointments.sql
+npm.cmd run dev
+```
+
+This converts all pending appointments, including older ones, to confirmed and updates the status constraint and default.
+Fresh installations using the current schema.sql can skip this step.
+
+Sign in as a patient or admin. In Postman use GET with `Authorization: Bearer <token>`.
+Replace YYYY-MM-DD with today or a future date in Asia/Kolkata.
+
+```http
+GET /api/v1/schedules/doctors?date=YYYY-MM-DD
+GET /api/v1/schedules/doctors?date=YYYY-MM-DD&specialization=Cardiology
+```
+
+Only `date` is required. A date-only search lists all active doctors with open schedules that day.
+Optionally filter by `specialization`. It matches the full specialty name regardless of case.
+Each result includes doctor_id, name, specialization, schedule_id, schedule_date and available_slots.
+Fully booked doctors appear with zero available slots. Past schedule searches and slot lists return an empty array.
+
+Use the schedule ID from the doctor search. For schedule 1, request
+`GET /api/v1/schedules/1/slots`. Past or cancelled schedules return an empty list.
+Choose an available slot and send both IDs to `POST /api/v1/appointments` with a patient token.
+
+```json
+{"schedule_id":1,"slot_id":2}
+```
+
+The server checks the date stored in doctor_daily_schedule.
+A successful booking returns 201 with appointment_status set to confirmed. The slot becomes booked.
+Only the patient who booked can cancel a confirmed appointment for today or later. Send PATCH /api/v1/appointments/:id/cancel without a body.
+A 204 response means the slot is available again. Past appointments and medical records remain readable by their participants.
+
+## API endpoints
+
+The server exposes 17 endpoints. Use the HTTP method shown and append the full path to `http://localhost:5000`.
+For example, open [http://localhost:5000/api/v1/doctors](http://localhost:5000/api/v1/doctors) in a browser.
+Opening `http://localhost:5000/` returns **404** because the app has no homepage.
+The browser address bar sends GET requests. Use Postman for POST and PATCH.
+
+For protected endpoints, select **Authorization > Bearer Token** in Postman and paste the token from login.
+Send request fields as JSON except for PDF uploads. Replace `:id` with the ID of the resource immediately before it.
+For example, `/api/v1/consultations/7/reports/3` downloads report 3 from consultation 7.
+
+| Method | Full path | Access | Request or result |
+|---|---|---|---|
+| POST | `/api/v1/auth/register` | Public | Create a patient with `name`, `email`, `password` |
+| POST | `/api/v1/auth/login` | Public | Send `email`, `password`, `role` (patient, doctor or admin) to get a token |
+| POST | `/api/v1/doctors` | Admin | `name`, `email`, `password`, `specialization` |
+| GET | `/api/v1/doctors` | Public | List active doctors|
+| POST | `/api/v1/schedules` | Admin or doctor | Send `schedule_date` (YYYY-MM-DD) and `max_patients` (1–1000). Admins must include `doctor_id`. Doctors can only create their own schedules and may omit it. |
+| GET | `/api/v1/schedules/doctors` | Patient or admin | Lists all doctors scheduled on the specified day. **Required** `date` (YYYY-MM-DD). **Optional** `specialization`. |
+| GET | `/api/v1/schedules/:schedule_id/slots` | Public | Required `schedule_id` in the path |
+| PATCH | `/api/v1/schedules/:id` | Admin | Send either `max_patients` or `{"schedule_status":"cancelled"}` |
+| POST | `/api/v1/appointments` | Patient | Book with `schedule_id` and `slot_id` |
+| GET | `/api/v1/appointments` | Patient or doctor | View own appointment history |
+| PATCH | `/api/v1/appointments/:id/cancel` | Patient who booked | Cancel a confirmed appointment for today or later |
+
+{    "schedule_id":1,
+    "slot_id": 18
+    eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpZCI6MSwicm9sZSI6InBhdGllbnQiLCJpYXQiOjE3OTc3ODI2NzIsImV4cCI6MTc5Nzc4NjI3Mn0.dHz09jV54rXQFAMSAVmxUHiCDT6yFI0K4t_7mogu9HA
+   eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpZCI6MSwicm9sZSI6ImRvY3RvciIsImlhdCI6MTc5Nzc4NDc2OSwiZXhwIjoxNzk3Nzg4MzY5fQ._J025VGNIYlBk_zEVRauIKDxY2atiGuGOexHyyPLlSE
+}
+| POST | `/api/v1/appointments/:id/consultations` | Assigned doctor | Send `symptoms` to start today's confirmed appointment |
+| GET | `/api/v1/consultations/:id` | Assigned doctor or patient | Get consultation details, prescriptions and report IDs |
+| PATCH | `/api/v1/consultations/:id/complete` | Assigned doctor | Send `diagnosis` and `notes` to complete the visit |
+| POST | `/api/v1/consultations/:id/prescriptions` | Assigned doctor | Send `document` as text during the visit |
+| POST | `/api/v1/consultations/:id/reports` | Assigned doctor | Use form-data with one PDF in `file` (up to 5 MiB) during the visit |
+| GET | `/api/v1/consultations/:id/reports/:report` | Assigned doctor or patient | Download the PDF using its report ID |
+
+See [Postman examples](API.md) for request bodies and expected responses.
+
+## Troubleshooting
+
+| Symptom | What to check |
+|---|---|
+| npm cannot find package.json | Run `Get-Location` and confirm the terminal is in the backend folder. |
+| PostgreSQL connection refused | Open `services.msc` and start the PostgreSQL service if stopped. Verify the host and port in pgAdmin. |
+| Password authentication failed | Test the PostgreSQL login in pgAdmin and check URL encoding in DATABASE_URL. |
+| Missing DATABASE_URL or JWT_SECRET | Confirm the file is named `backend/.env`, save it and restart Express. |
+| Relation does not exist | Compare the database in DATABASE_URL with the Query Tool connection used in step 3. |
+| EADDRINUSE | Stop the other server with Ctrl+C or change PORT and update the URL in Postman. |
+| Cannot GET / | Open `/api/v1/doctors` to test the backend. There is no homepage route. |
+
+<details>
+<summary>Database design, ER diagram, normalization and indexes</summary>
+
+
+The latest ten-table specification supersedes the earlier nine-table draft. This review covers the supplied design. No database connection, schema modification or test was performed.
+
+## Relationships
+
+```mermaid
+erDiagram
+    doctors ||--o{ doctor_daily_schedule : owns
+    doctor_daily_schedule ||--|{ slots_book : generates
+    slots_book ||--o{ appointments : "slot_id plus schedule_id"
+    patients ||--o{ appointments : books
+    appointments ||--o| consultations : starts
+    consultations ||--o{ prescriptions : produces
+    consultations ||--o{ medical_reports : receives
+    admins {
+        bigint admin_id PK
+        varchar email UK
+    }
+    doctors {
+        bigint doctor_id PK
+        varchar email UK
+    }
+    patients {
+        bigint patient_id PK
+        varchar email UK
+    }
+    doctor_daily_schedule {
+        bigint schedule_id PK
+        bigint doctor_id FK
+        date schedule_date
+    }
+    slots_book {
+        int slot_id PK
+        bigint schedule_id PK, FK
+        varchar slot_status
+    }
+    appointments {
+        bigint appointment_id PK
+        int slot_id FK
+        bigint schedule_id FK
+        bigint patient_id FK
+    }
+    consultations {
+        bigint consultation_id PK
+        bigint appointment_id FK, UK
+    }
+    prescriptions {
+        bigint prescription_id PK
+        bigint consultation_id FK
+    }
+    medical_reports {
+        bigint report_id PK
+        bigint consultation_id FK
+        text file_path UK
+    }
+    audit_logs {
+        bigint log_id PK
+        bigint actor_id
+        varchar actor_role
+        uuid request_id
+    }
+```
+
+Each FK references its parent's matching PK with ON DELETE RESTRICT. A doctor can own many dates, with unique (doctor_id, schedule_date). Each schedule generates slots 1 through max_patients in one transaction. The diagram shows the intended minimum of one slot. The FK alone permits zero.
+
+The two appointment slot columns form one composite FK to slots_book(slot_id, schedule_id). A slot can have many historical appointments. The partial unique index excludes cancelled records and protects all other states. Each appointment has one patient. Doctors and patients are therefore many-to-many through bookings. A unique appointment_id in consultations allows at most one visit per appointment. A visit can have many separate prescriptions and reports.
+
+Admins manage records by authorization. No creator FK is specified. Audit actors are logical references to one of three tables. An ordinary FK cannot select its target by actor_role. Derive the pair from an authenticated, active account and insert audit entries in the same transaction as changes. A future shared identities table could provide one enforceable actor FK. No additional table is proposed for immediate implementation.
+
+## Functional dependencies
+
+Each key listed independently determines the entire row. The first key is primary. The final column explains the non-key facts and any dependency assumptions.
+
+| Table | Candidate keys | Dependent facts |
+|---|---|---|
+| doctors | doctor_id or email | Name, hash, specialization and status belong to the account. Specialization does not determine status. |
+| patients | patient_id or email | Name, hash and status belong to the patient. Names can repeat. |
+| admins | admin_id or email | Name, hash, status and creation instant belong to the admin. |
+| doctor_daily_schedule | schedule_id or (doctor_id, schedule_date) | Capacity and status depend on the full doctor/day pair. Neither component fixes them. |
+| slots_book | (slot_id, schedule_id) | Status depends on both parts. Local slot numbers repeat and slots within a schedule can differ. |
+| appointments | appointment_id | Slot pair, patient, state and timestamps describe a booking. State constrains timestamp presence without determining the instant. |
+| consultations | consultation_id or appointment_id | Symptoms, diagnosis, notes and consultation time describe one visit. |
+| prescriptions | prescription_id | Consultation, document and issue time describe one prescription. A visit can produce several. |
+| medical_reports | report_id or file_path | Consultation and upload time describe one file assuming a unique immutable path. |
+| audit_logs | log_id | Actor pair, action, entity pair, changed fields, reason, request and time describe one event. A request can generate several events. |
+
+**1NF.** Each table has a key and one value per attribute under the stated semantics. Treat a prescription as one document and changed_fields as one opaque JSONB event value. If individual changes or medicines need relational queries, review separate child tables first. Strict atomicity depends on this interpretation.
+
+**2NF.** The two composite candidate keys are examined above. All other candidates have a single attribute, so no partial dependency exists. Conditional slot uniqueness does not make the pair a candidate key across all appointments.
+
+**3NF.** Under the stated rules, no non-key determinant fixes another non-prime attribute within these tables. In particular schedule_id determines doctor_id, so including doctor_id in appointments would introduce a transitive dependency. Derive visit participants through the booking. Treat request_id as a correlation value. If one request necessarily fixes one actor across multiple audit rows, request_id → actor pair introduces a potential 3NF exception. Preserve the requested audit snapshot pending that decision.
+
+## Constraints and transaction proposals
+
+- Normalize and trim emails consistently before registration and login. UNIQUE alone is case sensitive. Consider a canonical-form CHECK per account table. Addresses can repeat across roles. Select a login context, verify the account and issue only its authenticated role. Only admins can register doctors.
+- Keep positive capacities and slot numbers. Generate slots with generate_series. Lock the schedule exclusively for resize, append higher numbers on growth and reject shrinking past any historical appointment. Freeze owner and date to preserve medical history. Reject schedule cancellation while confirmed or in-progress visits remain.
+- Use one pooled client per transaction. Lock doctor, schedule, slot and appointment in that order where applicable. Use FOR SHARE on stable parents during booking and FOR UPDATE on the slot. Check active accounts, open schedule and hospital-local date. At READ COMMITTED a competing writer waits and rechecks availability after the first commits. Return 409 for an occupied slot. Roll back failed writes, release the client in finally and publish queue changes only after commit.
+- Pair confirmed with booked, in_progress with in_progress and completed with completed. Only confirmed may become cancelled, with cancelled_at at or after booked_at and slot returned to available. Reject terminal edits. CHECK constraints validate individual rows. They cannot enforce this cross-table agreement.
+- Serialize consultation starts with FOR UPDATE on the doctor before checking all that doctor's schedules for an in-progress appointment. All start paths must cooperate. A per-schedule unique index alone misses overlaps across dates. Create the consultation and update both states atomically. Require diagnosis and notes before completion.
+- Restrict runtime audit privileges to INSERT and authorized SELECT. Deny modification and truncation. Keep credentials, clinical content and raw request bodies out of metadata and free-text reasons. Record failed anonymous logins in operational logs because no authenticated actor exists.
+- Freeze finalized clinical records. Before enabling corrections, approve a separate protected append-only revision store with record identity, version, previous and corrected content, actor, mandatory reason and timestamp. Limit access separately from operational admins and write revisions atomically. No revision table or correction endpoint has been added.
+
+## Index plan
+
+Reuse all PK and UNIQUE indexes including the doctor/date and consultation appointment keys. Keep uq_slot_booking exactly as supplied. Each extra index increases storage and write work, especially when status changes.
+
+| Proposed index | Query served |
+|---|---|
+| doctors(specialization, doctor_id) WHERE doctor_status = 'active' | Active specialty directory with stable ordering |
+| doctor_daily_schedule(schedule_date, doctor_id) | Calendar across doctors, since doctor/date uniqueness leads with doctor |
+| slots_book(schedule_id, slot_id) | Ordered queue for one schedule, reversing the required PK order |
+| appointments(schedule_id, appointment_status, slot_id) | Schedule lists, state filters and in-progress checks including historical schedules |
+| appointments(patient_id, booked_at DESC, appointment_id DESC) | Patient history with deterministic pagination |
+| prescriptions(consultation_id, issued_at DESC) | Visit prescription list |
+| medical_reports(consultation_id, uploaded_at DESC) | Visit file list |
+| audit_logs(created_at DESC, log_id DESC) | Latest events with stable pagination |
+| audit_logs(actor_role, actor_id, created_at DESC) | Activity by account |
+
+Defer standalone low-cardinality status indexes. Index choices are workload hypotheses. No EXPLAIN ANALYZE or performance testing was performed.
+
+</details>
+dactor2@example.com
+dactor@example.com
