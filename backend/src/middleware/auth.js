@@ -1,7 +1,8 @@
 import jwt from 'jsonwebtoken'
+import { timedMiddleware, timedSync } from './logger.js'
 import { pool } from '../config/database.js'
 
-export async function authenticate(req, res, next) {
+export const authenticate = timedMiddleware('Check credentials and account status', async (req, res, next) => {
 
     const header = req.headers.authorization
 
@@ -16,9 +17,9 @@ export async function authenticate(req, res, next) {
     let user
 
     try {
-        user = jwt.verify(token, process.env.JWT_SECRET, {
+        user = timedSync('Verify JWT signature and expiry', () => jwt.verify(token, process.env.JWT_SECRET, {
             algorithms: ['HS256']
-        })
+        }))
     } catch (error) {
         return res.status(401).json({
             message: 'Invalid or expired token'
@@ -78,12 +79,12 @@ export async function authenticate(req, res, next) {
             message: 'Internal server error'
         })
     }
-}
+})
 
 
 export function authorize(...allowedRoles) {
 
-    return (req, res, next) => {
+    return timedMiddleware('Check role permissions', (req, res, next) => {
 
         if (!req.user || !allowedRoles.includes(req.user.role)) {
             return res.status(403).json({
@@ -92,5 +93,5 @@ export function authorize(...allowedRoles) {
         }
 
         next()
-    }
+    })
 }

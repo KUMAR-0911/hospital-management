@@ -10,10 +10,15 @@
     "start": "node src/server.js",
     "dev": "nodemon src/server.js",
     "setup": "node src/setup.js",
-    "test": "node test-api.js"
+    "test": "node test-api.js",
+    "check": "node bcrypt-benchmark.js"
   },
   "dependencies": {
-    "bcryptjs": "^3.0.3",
+    "@azure/monitor-opentelemetry": "^1.21.0",
+    "@express-rate-limit/cluster-memory-store": "^0.3.1",
+    "@opentelemetry/api-logs": "^0.221.0",
+    "@socket.io/cluster-adapter": "^0.3.0",
+    "bcrypt": "^6.0.0",
     "cors": "^2.8.6",
     "dotenv": "^18.0.10",
     "express": "^5.3.0",
@@ -21,6 +26,7 @@
     "jsonwebtoken": "^9.0.3",
     "multer": "^2.5.0",
     "pg": "^8.23.1",
+    "socket.io": "^4.8.4",
     "zod": "^4.6.7"
   },
   "devDependencies": {

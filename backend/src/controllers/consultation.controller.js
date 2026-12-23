@@ -1,9 +1,10 @@
 import { pool } from '../config/database.js'
-import { open, unlink } from 'node:fs/promises'
-import { join } from 'node:path'
+import { queueChanged, recordChanged } from '../realtime.js'
+import { timed } from '../middleware/logger.js'
 import { pipeline } from 'node:stream/promises'
-
-export const reportDirectory = join(import.meta.dirname, '../../uploads/reports')
+import { randomUUID } from 'node:crypto'
+import { receivePdf } from '../receive-pdf.js'
+import { withReportTransaction, ReportError, reportBytes } from '../reports.js'
 
 export async function startConsultation(req, res) {
   const appointmentId = Number(req.params.id)
@@ -22,13 +23,14 @@ export async function startConsultation(req, res) {
     db = await pool.connect()
     await db.query('BEGIN')
 
-    // Lock the doctor first so two appointments cannot start at the same time.
-    await db.query('SELECT doctor_id FROM doctors WHERE doctor_id = $1 FOR UPDATE', [doctorId])
+    // Serialize starts per doctor without blocking bookings that read the doctor.
+    // Keep this separate so the next READ COMMITTED snapshot sees the previous start.
+    await db.query('SELECT pg_advisory_xact_lock(17001, $1::int)', [doctorId])
 
     const ongoing = await db.query(
-      `SELECT a.appointment_id FROM appointments a
+      `SELECT 1 FROM appointments a
        JOIN doctor_daily_schedule s ON s.schedule_id = a.schedule_id
-       WHERE s.doctor_id = $1 AND a.appointment_status = 'in_progress'`,
+       WHERE s.doctor_id = $1 AND a.appointment_status = 'in_progress' LIMIT 1`,
       [doctorId]
     )
     if (ongoing.rows.length > 0) {
@@ -37,13 +39,12 @@ export async function startConsultation(req, res) {
     }
 
     const result = await db.query(
-      `SELECT a.appointment_id, a.schedule_id, a.slot_id
-       FROM appointments a
-       JOIN doctor_daily_schedule s ON s.schedule_id = a.schedule_id
-       WHERE a.appointment_id = $1 AND s.doctor_id = $2
+      `UPDATE appointments a SET appointment_status = 'in_progress'
+       FROM doctor_daily_schedule s
+       WHERE s.schedule_id = a.schedule_id AND a.appointment_id = $1 AND s.doctor_id = $2
          AND a.appointment_status = 'confirmed'
          AND s.schedule_date = (now() AT TIME ZONE 'Asia/Kolkata')::date
-       FOR UPDATE OF a`,
+       RETURNING a.appointment_id, a.schedule_id, a.slot_id, a.patient_id`,
       [appointmentId, doctorId]
     )
     const appointment = result.rows[0]
@@ -52,10 +53,6 @@ export async function startConsultation(req, res) {
       return res.status(409).json({ message: 'No confirmed appointment for you today' })
     }
 
-    await db.query(
-      "UPDATE appointments SET appointment_status = 'in_progress' WHERE appointment_id = $1",
-      [appointment.appointment_id]
-    )
     await db.query(
       `UPDATE slots_book SET slot_status = 'in_progress'
        WHERE schedule_id = $1 AND slot_id = $2`,
@@ -68,6 +65,7 @@ export async function startConsultation(req, res) {
     )
 
     await db.query('COMMIT')
+    void queueChanged(req, appointment.schedule_id, doctorId, appointment.patient_id)
     return res.status(201).json(consultation.rows[0])
   } catch {
     if (db) {
@@ -87,7 +85,13 @@ export async function getConsultation(req, res) {
 
   try {
     const result = await pool.query(
-      `SELECT c.*, a.schedule_id, a.slot_id, a.appointment_status
+      `SELECT c.*, a.schedule_id, a.slot_id, a.appointment_status,
+              COALESCE((SELECT json_agg(p ORDER BY p.prescription_id)
+                        FROM prescriptions p WHERE p.consultation_id=c.consultation_id), '[]') AS prescriptions,
+              COALESCE((SELECT json_agg(json_build_object('report_id', r.report_id,
+                                                           'uploaded_at', r.uploaded_at)
+                                        ORDER BY r.report_id)
+                        FROM medical_reports r WHERE r.consultation_id=c.consultation_id), '[]') AS reports
        FROM consultations c
        JOIN appointments a ON a.appointment_id = c.appointment_id
        JOIN doctor_daily_schedule s ON s.schedule_id = a.schedule_id
@@ -101,17 +105,9 @@ export async function getConsultation(req, res) {
       return res.status(404).json({ message: 'Consultation not found' })
     }
 
-    const prescriptions = await pool.query(
-      'SELECT * FROM prescriptions WHERE consultation_id = $1',
-      [consultationId]
-    )
-    const reports = await pool.query(
-      'SELECT report_id, uploaded_at FROM medical_reports WHERE consultation_id = $1',
-      [consultationId]
-    )
-
-    consultation.prescriptions = prescriptions.rows
-    consultation.reports = reports.rows
+    // Preserve the timestamp format previously produced by node-postgres.
+    for (const p of consultation.prescriptions) if (p.issued_at) p.issued_at = new Date(p.issued_at)
+    for (const r of consultation.reports) if (r.uploaded_at) r.uploaded_at = new Date(r.uploaded_at)
     return res.json(consultation)
   } catch {
     return res.status(500).json({ message: 'Server error' })
@@ -140,12 +136,12 @@ export async function completeConsultation(req, res) {
     await db.query('BEGIN')
 
     const result = await db.query(
-      `SELECT a.appointment_id, a.appointment_status, a.schedule_id, a.slot_id
+      `SELECT a.appointment_id, a.appointment_status, a.schedule_id, a.slot_id, a.patient_id
        FROM consultations c
        JOIN appointments a ON a.appointment_id = c.appointment_id
        JOIN doctor_daily_schedule s ON s.schedule_id = a.schedule_id
        WHERE c.consultation_id = $1 AND s.doctor_id = $2
-       FOR UPDATE OF a`,
+       FOR NO KEY UPDATE OF a`,
       [consultationId, doctorId]
     )
 
@@ -174,6 +170,8 @@ export async function completeConsultation(req, res) {
     )
 
     await db.query('COMMIT')
+    void queueChanged(req, appointment.schedule_id, doctorId, appointment.patient_id)
+    recordChanged(req, appointment.patient_id, consultationId)
     return res.sendStatus(204)
   } catch {
     if (db) {
@@ -203,12 +201,12 @@ export async function addPrescription(req, res) {
     await db.query('BEGIN')
 
     const result = await db.query(
-      `SELECT a.appointment_id, a.appointment_status, a.schedule_id, a.slot_id
+      `SELECT a.appointment_id, a.appointment_status, a.schedule_id, a.slot_id, a.patient_id
        FROM consultations c
        JOIN appointments a ON a.appointment_id = c.appointment_id
        JOIN doctor_daily_schedule s ON s.schedule_id = a.schedule_id
        WHERE c.consultation_id = $1 AND s.doctor_id = $2
-       FOR UPDATE OF a`,
+       FOR SHARE OF a`,
       [consultationId, doctorId]
     )
 
@@ -228,6 +226,7 @@ export async function addPrescription(req, res) {
     )
 
     await db.query('COMMIT')
+    recordChanged(req, appointment.patient_id, consultationId)
     return res.status(201).json(prescription.rows[0])
   } catch {
     if (db) {
@@ -239,86 +238,58 @@ export async function addPrescription(req, res) {
   }
 }
 
-async function isPdf(file) {
-  const handle = await open(file.path, 'r')
-  try {
-    const header = Buffer.alloc(5)
-    const trailer = Buffer.alloc(Math.min(1024, file.size))
-    await handle.read(header, 0, header.length, 0)
-    await handle.read(trailer, 0, trailer.length, file.size - trailer.length)
-    return header.toString() === '%PDF-' && trailer.toString('latin1').trimEnd().endsWith('%%EOF')
-  } finally {
-    await handle.close()
+async function checkVisit(db, consultationId, doctorId, lock) {
+  const { rows } = await db.query(
+    `SELECT a.appointment_status, a.patient_id
+     FROM consultations c
+     JOIN appointments a USING (appointment_id)
+     JOIN doctor_daily_schedule s USING (schedule_id)
+     WHERE c.consultation_id = $1 AND s.doctor_id = $2
+     ${lock ? 'FOR SHARE OF a' : ''}`,
+    [consultationId, doctorId]
+  )
+  if (!rows.length) throw new ReportError(404, 'Consultation not found')
+  if (rows[0].appointment_status !== 'in_progress') {
+    throw new ReportError(409, 'Consultation is closed')
   }
+  return rows[0].patient_id
 }
 
 export async function uploadReport(req, res) {
-  const file = req.file
-  if (!file) {
-    return res.status(400).json({ message: 'A PDF file is required' })
+  const id = Number(req.params.id)
+  if (!Number.isInteger(id) || id < 1 || id > 2147483647) {
+    return res.status(400).json({ message: 'Invalid consultationId' })
   }
-
-  const consultationId = Number(req.params.id)
-  const doctorId = req.user.id
-  let saved = false
-  let db
   try {
-    if (!Number.isInteger(consultationId) || consultationId < 1 || consultationId > 2147483647) {
-      return res.status(400).json({ message: 'Invalid consultationId' })
-    }
-    if (!(await isPdf(file))) {
-      return res.status(400).json({ message: 'Invalid PDF contents' })
-    }
-    db = await pool.connect()
-    await db.query('BEGIN')
-
-    const result = await db.query(
-      `SELECT a.appointment_id, a.appointment_status, a.schedule_id, a.slot_id
-       FROM consultations c
-       JOIN appointments a ON a.appointment_id = c.appointment_id
-       JOIN doctor_daily_schedule s ON s.schedule_id = a.schedule_id
-       WHERE c.consultation_id = $1 AND s.doctor_id = $2
-       FOR UPDATE OF a`,
-      [consultationId, doctorId]
-    )
-
-    const appointment = result.rows[0]
-    if (!appointment) {
-      await db.query('ROLLBACK')
-      return res.status(404).json({ message: 'Consultation not found' })
-    }
-    if (appointment.appointment_status !== 'in_progress') {
-      await db.query('ROLLBACK')
-      return res.status(409).json({ message: 'Consultation is closed' })
-    }
-
-    // Existing databases require non-null content. New PDFs live only on disk.
-    const report = await db.query(
-      `INSERT INTO medical_reports (consultation_id, file_path, content)
-       VALUES ($1, $2, ''::bytea)
-       RETURNING report_id`,
-      [consultationId, file.filename]
-    )
-
-    await db.query('COMMIT')
-    saved = true
-    return res.status(201).json(report.rows[0])
-  } catch {
-    if (db) {
-      await db.query('ROLLBACK')
+    await checkVisit(pool, id, req.user.id, false)
+    const { patientId, report } = await withReportTransaction(async getDb => {
+      await timed('PDF upload', () => receivePdf(req, res, getDb))
+      // Lock only after streaming and recheck in case the visit closed meanwhile.
+      const db = await getDb()
+      const patientId = await checkVisit(db, id, req.user.id, true)
+      if (res.destroyed) throw new Error('Client disconnected')
+      // Keep the required legacy column as an opaque identifier.
+      const { rows } = await db.query(
+        `INSERT INTO medical_reports (consultation_id, file_path, content)
+         VALUES ($1, $2, ${reportBytes})
+         RETURNING report_id`,
+        [id, randomUUID()]
+      )
+      return { patientId, report: rows[0] }
+    })
+    recordChanged(req, patientId, id)
+    return res.status(201).json(report)
+  } catch (error) {
+    if (res.destroyed) return
+    if (error instanceof ReportError) {
+      return res.status(error.status).json({ message: error.message })
     }
     return res.status(500).json({ message: 'Server error' })
-  } finally {
-    if (db) db.release()
-    if (!saved) {
-      await unlink(file.path).catch(() => console.error('Could not remove rejected report'))
-    }
   }
 }
 
-// Older reports are stored in PostgreSQL. Read them in 64 KiB chunks.
 async function* databaseReport(reportId, size) {
-  const chunkSize = 64 * 1024
+  const chunkSize = 256 * 1024
   for (let position = 1; position <= size; position += chunkSize) {
     const result = await pool.query(
       'SELECT substring(content FROM $2 FOR $3) AS chunk FROM medical_reports WHERE report_id = $1',
@@ -340,7 +311,7 @@ export async function downloadReport(req, res) {
 
   try {
     const result = await pool.query(
-      `SELECT r.file_path, octet_length(r.content) AS size FROM medical_reports r
+      `SELECT octet_length(r.content) AS size FROM medical_reports r
        JOIN consultations c ON c.consultation_id = r.consultation_id
        JOIN appointments a ON a.appointment_id = c.appointment_id
        JOIN doctor_daily_schedule s ON s.schedule_id = a.schedule_id
@@ -354,24 +325,12 @@ export async function downloadReport(req, res) {
       return res.status(404).json({ message: 'Report not found' })
     }
 
-    if (report.size > 0) {
-      res.attachment('report.pdf')
-      await pipeline(databaseReport(reportId, report.size), res)
-      return
-    }
-
-    // Only accept the random filenames generated by Multer.
-    if (!/^[a-f0-9]{32}$/.test(report.file_path)) {
-      return res.status(404).json({ message: 'Report not found' })
-    }
-    const file = await open(join(reportDirectory, report.file_path), 'r')
+    if (!report.size) return res.status(404).json({ message: 'Report not found' })
     res.attachment('report.pdf')
-    await pipeline(file.createReadStream(), res)
-  } catch (error) {
+    res.set('Content-Length', String(report.size))
+    await timed('PDF streaming', () => pipeline(databaseReport(reportId, report.size), res))
+  } catch {
     if (res.headersSent || res.destroyed) return
-    if (error.code === 'ENOENT') {
-      return res.status(404).json({ message: 'Report not found' })
-    }
     return res.status(500).json({ message: 'Server error' })
   }
 }

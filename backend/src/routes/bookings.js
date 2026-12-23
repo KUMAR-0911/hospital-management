@@ -1,4 +1,5 @@
 import { Router } from 'express'
+import { queueChanged } from '../realtime.js'
 import { z } from 'zod'
 import { pool } from '../config/database.js'
 import { handleError } from '../middleware/error.js'
@@ -33,27 +34,22 @@ bookings.post('/schedules', authenticate, authorize('admin', 'doctor'), async (r
     return res.status(400).json({ message: 'Admins must provide doctor_id' })
   }
 
-  const db = await pool.connect()
-  try {
-    await db.query('BEGIN')
-    const { rows } = await db.query(
-      `INSERT INTO doctor_daily_schedule(doctor_id,schedule_date,max_patients)
-       SELECT doctor_id,$2,$3 FROM doctors
+  // Both inserts are atomic in a single statement.
+  const { rows } = await pool.query(
+    `WITH created AS (
+       INSERT INTO doctor_daily_schedule(doctor_id, schedule_date, max_patients)
+       SELECT doctor_id, $2, $3 FROM doctors
        WHERE doctor_id=$1 AND doctor_status='active' AND $2::date>=${today}
-       RETURNING *,schedule_date::text`, [doctorId, schedule_date, max_patients])
-    if (!rows.length) {
-      await db.query('ROLLBACK')
-      return res.status(400).json({ message: 'Check doctor and schedule date' })
-    }
-    await addSlots(db, rows[0].schedule_id, 1, max_patients)
-    await db.query('COMMIT')
-    res.status(201).json(rows[0])
-  } catch (error) {
-    await db.query('ROLLBACK')
-    throw error
-  } finally {
-    db.release()
+       RETURNING schedule_id, doctor_id, schedule_date::text, max_patients, schedule_status
+     ), slots AS (
+       INSERT INTO slots_book(schedule_id, slot_id)
+       SELECT schedule_id, generate_series(1, max_patients) FROM created
+     )
+     SELECT * FROM created`, [doctorId, schedule_date, max_patients])
+  if (!rows.length) {
+    return res.status(400).json({ message: 'Check doctor and schedule date' })
   }
+  res.status(201).json(rows[0])
 })
 
 bookings.get('/schedules/doctors', authenticate, authorize('patient', 'admin'), async (req, res) => {
@@ -63,15 +59,15 @@ bookings.get('/schedules/doctors', authenticate, authorize('patient', 'admin'), 
 
   const { rows } = await pool.query(
     `SELECT d.doctor_id, d.name, d.specialization, s.schedule_id, s.schedule_date::text,
-            count(*) FILTER (WHERE b.slot_status = 'available')::int AS available_slots
+            s.max_patients,
+            (SELECT count(*)::int FROM slots_book b
+             WHERE b.schedule_id = s.schedule_id AND b.slot_status = 'available') AS available_slots
      FROM doctor_daily_schedule s
      JOIN doctors d USING (doctor_id)
-     JOIN slots_book b USING (schedule_id)
      WHERE s.schedule_date = $1 AND s.schedule_date >= ${today}
        AND s.schedule_status = 'open' AND d.doctor_status = 'active'
        AND ($2::int IS NULL OR d.doctor_id = $2)
        AND ($3::text IS NULL OR lower(d.specialization) = lower($3))
-     GROUP BY d.doctor_id, s.schedule_id
      ORDER BY d.name, d.doctor_id`, [date, doctorId, specialization])
   if (doctorId && !rows.length) {
     const missing = await pool.query(
@@ -108,24 +104,31 @@ bookings.patch('/schedules/:id', authenticate, admin, async (req, res) => {
   try {
     await db.query('BEGIN')
     const { rows } = await db.query(
-      "SELECT * FROM doctor_daily_schedule WHERE schedule_id=$1 AND schedule_status='open' FOR UPDATE", [key])
+      "SELECT max_patients FROM doctor_daily_schedule WHERE schedule_id=$1 AND schedule_status='open' FOR NO KEY UPDATE", [key])
     if (!rows.length) {
       await db.query('ROLLBACK')
       return res.status(404).json({ message: 'Open schedule not found' })
     }
     const size = input.max_patients
+    const previous = rows[0].max_patients
     if (size) {
-      const history = await db.query('SELECT 1 FROM appointments WHERE schedule_id=$1 AND slot_id>$2', [key, size])
-      if (history.rowCount) {
-        await db.query('ROLLBACK')
-        return res.status(409).json({ message: 'Slots have appointment history' })
+      if (size < previous) {
+        const history = await db.query(
+          'SELECT 1 FROM appointments WHERE schedule_id=$1 AND slot_id>$2 LIMIT 1', [key, size])
+        if (history.rowCount) {
+          await db.query('ROLLBACK')
+          return res.status(409).json({ message: 'Slots have appointment history' })
+        }
+        await db.query('DELETE FROM slots_book WHERE schedule_id=$1 AND slot_id>$2', [key, size])
+      } else if (size > previous) {
+        await addSlots(db, key, previous + 1, size)
       }
-      await db.query('DELETE FROM slots_book WHERE schedule_id=$1 AND slot_id>$2', [key, size])
-      await addSlots(db, key, rows[0].max_patients + 1, size)
-      await db.query('UPDATE doctor_daily_schedule SET max_patients=$2 WHERE schedule_id=$1', [key, size])
+      if (size !== previous) {
+        await db.query('UPDATE doctor_daily_schedule SET max_patients=$2 WHERE schedule_id=$1', [key, size])
+      }
     } else {
       const active = await db.query(
-        "SELECT 1 FROM appointments WHERE schedule_id=$1 AND appointment_status IN ('confirmed','in_progress')", [key])
+        "SELECT 1 FROM appointments WHERE schedule_id=$1 AND appointment_status IN ('confirmed','in_progress') LIMIT 1", [key])
       if (active.rowCount) {
         await db.query('ROLLBACK')
         return res.status(409).json({ message: 'Schedule has active appointments' })
@@ -152,7 +155,7 @@ bookings.post('/appointments', authenticate, authorize('patient'), async (req, r
   try {
     await db.query('BEGIN')
     const result = await db.query(
-      `SELECT schedule_status, doctor_status, schedule_date >= ${today} AS bookable_date,
+      `SELECT doctor_id, schedule_status, doctor_status, schedule_date >= ${today} AS bookable_date,
               ($2::date IS NULL OR schedule_date = $2) AS date_matches
        FROM doctor_daily_schedule JOIN doctors USING (doctor_id)
        WHERE schedule_id = $1 FOR SHARE`, [schedule_id, date])
@@ -166,18 +169,21 @@ bookings.post('/appointments', authenticate, authorize('patient'), async (req, r
       await db.query('ROLLBACK')
       return res.status(409).json({ message: 'Schedule unavailable' })
     }
-    const slot = await db.query(
-      `UPDATE slots_book SET slot_status='booked'
-       WHERE schedule_id=$1 AND slot_id=$2 AND slot_status='available'`, [schedule_id, slot_id])
-    if (!slot.rowCount) {
+    const { rows } = await db.query(
+      `WITH claimed AS (
+         UPDATE slots_book SET slot_status='booked'
+         WHERE schedule_id=$1 AND slot_id=$2 AND slot_status='available'
+         RETURNING schedule_id, slot_id
+       )
+       INSERT INTO appointments(schedule_id,slot_id,patient_id)
+       SELECT schedule_id, slot_id, $3 FROM claimed RETURNING *`,
+      [schedule_id, slot_id, req.user.id])
+    if (!rows.length) {
       await db.query('ROLLBACK')
       return res.status(409).json({ message: 'Slot unavailable' })
     }
-    const { rows } = await db.query(
-      `INSERT INTO appointments(schedule_id,slot_id,patient_id,appointment_status)
-       VALUES($1,$2,$3,'confirmed') RETURNING *`,
-      [schedule_id, slot_id, req.user.id])
     await db.query('COMMIT')
+    void queueChanged(req, schedule_id, schedule.doctor_id, req.user.id)
     res.status(201).json(rows[0])
   } catch (error) {
     await db.query('ROLLBACK')
@@ -188,10 +194,14 @@ bookings.post('/appointments', authenticate, authorize('patient'), async (req, r
 })
 
 bookings.get('/appointments', authenticate, authorize('patient','doctor'), async (req, res) => {
+  const owner = req.user.role === 'doctor' ? 's.doctor_id' : 'a.patient_id'
   const { rows } = await pool.query(
-    `SELECT a.*,doctor_id,schedule_date::text,consultation_id FROM appointments a JOIN doctor_daily_schedule USING(schedule_id) LEFT JOIN consultations USING(appointment_id)
-     WHERE ($1='doctor' AND doctor_id=$2) OR ($1='patient' AND patient_id=$2)
-     ORDER BY schedule_date,slot_id`, [req.user.role, req.user.id])
+    `SELECT a.*, s.doctor_id, s.schedule_date::text, c.consultation_id
+     FROM appointments a
+     JOIN doctor_daily_schedule s USING (schedule_id)
+     LEFT JOIN consultations c USING (appointment_id)
+     WHERE ${owner}=$1
+     ORDER BY s.schedule_date, a.slot_id, a.appointment_id`, [req.user.id])
   res.json(rows)
 })
 
@@ -205,7 +215,7 @@ bookings.patch('/appointments/:id/cancel', authenticate, authorize('patient'), a
        FROM doctor_daily_schedule s
        WHERE a.schedule_id=s.schedule_id AND s.schedule_date>=${today}
          AND a.appointment_id=$1 AND a.patient_id=$2 AND a.appointment_status='confirmed'
-       RETURNING a.schedule_id,a.slot_id`, [key, req.user.id])
+       RETURNING a.schedule_id,a.slot_id,s.doctor_id`, [key, req.user.id])
     if (!rows.length) {
       await db.query('ROLLBACK')
       return res.status(409).json({ message: 'Appointment cannot be cancelled' })
@@ -218,6 +228,7 @@ bookings.patch('/appointments/:id/cancel', authenticate, authorize('patient'), a
       return res.status(409).json({ message: 'Slot is not booked' })
     }
     await db.query('COMMIT')
+    void queueChanged(req, rows[0].schedule_id, rows[0].doctor_id, req.user.id)
     res.sendStatus(204)
   } catch (error) {
     await db.query('ROLLBACK')

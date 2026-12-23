@@ -204,6 +204,18 @@ Opening `http://localhost:5000/` returns **404** because the app has no homepage
 The browser address bar sends GET requests. Use Postman for POST and PATCH.
 
 For protected endpoints, select **Authorization > Bearer Token** in Postman and paste the token from login.
+### Connection lifetime
+
+Registration and doctor creation hash passwords before borrowing an insert connection. Login reads the stored hash with pool.query, which releases its connection before bcrypt.compare and JWT signing. The request log lists checkout count and cumulative hold time separately from pool wait time. Hold time overlaps the individual query steps.
+
+### PDF storage
+
+Report uploads accept one PDF under the multipart field `file`, up to 5 MiB. Node streams 256 KiB blocks to a PostgreSQL temporary table, then PostgreSQL combines the blocks into `medical_reports.content` (BYTEA) in one transaction. The database role needs TEMP permission. The initial authorization query releases its connection before reading the upload. The transaction borrows a connection on the first validated block and retains it through commit or rollback. Multipart input times out after 60 seconds. Downloads read 256 KiB slices from PostgreSQL. No local PDF directory is required.
+
+For an older installation with disk-backed reports, pause writes and run `node src/migrate-reports.js` from the backend directory with the original uploads/reports folder available before switching versions. This fills only empty content columns and verifies SHA-256 before and after each commit. It leaves the source files in place for verification. New installations need no migration.
+
+### Requests
+
 Send request fields as JSON except for PDF uploads. Replace `:id` with the ID of the resource immediately before it.
 For example, `/api/v1/consultations/7/reports/3` downloads report 3 from consultation 7.
 
@@ -221,11 +233,6 @@ For example, `/api/v1/consultations/7/reports/3` downloads report 3 from consult
 | GET | `/api/v1/appointments` | Patient or doctor | View own appointment history |
 | PATCH | `/api/v1/appointments/:id/cancel` | Patient who booked | Cancel a confirmed appointment for today or later |
 
-{    "schedule_id":1,
-    "slot_id": 18
-    eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpZCI6MSwicm9sZSI6InBhdGllbnQiLCJpYXQiOjE3OTc3ODI2NzIsImV4cCI6MTc5Nzc4NjI3Mn0.dHz09jV54rXQFAMSAVmxUHiCDT6yFI0K4t_7mogu9HA
-   eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpZCI6MSwicm9sZSI6ImRvY3RvciIsImlhdCI6MTc5Nzc4NDc2OSwiZXhwIjoxNzk3Nzg4MzY5fQ._J025VGNIYlBk_zEVRauIKDxY2atiGuGOexHyyPLlSE
-}
 | POST | `/api/v1/appointments/:id/consultations` | Assigned doctor | Send `symptoms` to start today's confirmed appointment |
 | GET | `/api/v1/consultations/:id` | Assigned doctor or patient | Get consultation details, prescriptions and report IDs |
 | PATCH | `/api/v1/consultations/:id/complete` | Assigned doctor | Send `diagnosis` and `notes` to complete the visit |
@@ -304,6 +311,7 @@ erDiagram
         bigint report_id PK
         bigint consultation_id FK
         text file_path UK
+        bytea content
     }
     audit_logs {
         bigint log_id PK
@@ -333,7 +341,7 @@ Each key listed independently determines the entire row. The first key is primar
 | appointments | appointment_id | Slot pair, patient, state and timestamps describe a booking. State constrains timestamp presence without determining the instant. |
 | consultations | consultation_id or appointment_id | Symptoms, diagnosis, notes and consultation time describe one visit. |
 | prescriptions | prescription_id | Consultation, document and issue time describe one prescription. A visit can produce several. |
-| medical_reports | report_id or file_path | Consultation and upload time describe one file assuming a unique immutable path. |
+| medical_reports | report_id or file_path | The legacy file_path column holds a unique identifier. The content column holds the PDF. |
 | audit_logs | log_id | Actor pair, action, entity pair, changed fields, reason, request and time describe one event. A request can generate several events. |
 
 **1NF.** Each table has a key and one value per attribute under the stated semantics. Treat a prescription as one document and changed_fields as one opaque JSONB event value. If individual changes or medicines need relational queries, review separate child tables first. Strict atomicity depends on this interpretation.
@@ -345,31 +353,53 @@ Each key listed independently determines the entire row. The first key is primar
 ## Constraints and transaction proposals
 
 - Normalize and trim emails consistently before registration and login. UNIQUE alone is case sensitive. Consider a canonical-form CHECK per account table. Addresses can repeat across roles. Select a login context, verify the account and issue only its authenticated role. Only admins can register doctors.
-- Keep positive capacities and slot numbers. Generate slots with generate_series. Lock the schedule exclusively for resize, append higher numbers on growth and reject shrinking past any historical appointment. Freeze owner and date to preserve medical history. Reject schedule cancellation while confirmed or in-progress visits remain.
-- Use one pooled client per transaction. Lock doctor, schedule, slot and appointment in that order where applicable. Use FOR SHARE on stable parents during booking and FOR UPDATE on the slot. Check active accounts, open schedule and hospital-local date. At READ COMMITTED a competing writer waits and rechecks availability after the first commits. Return 409 for an occupied slot. Roll back failed writes, release the client in finally and publish queue changes only after commit.
+- Keep positive capacities and slot numbers. Generate slots with generate_series. Lock the schedule with FOR NO KEY UPDATE for resize, append higher numbers on growth and reject shrinking past any historical appointment. Freeze owner and date to preserve medical history. Reject schedule cancellation while confirmed or in-progress visits remain.
+- Use one pooled client per transaction. Lock doctor, schedule, slot and appointment in that order where applicable. Use FOR SHARE on stable parents during booking and claim the slot with a conditional UPDATE. Check active accounts, open schedule and hospital-local date. At READ COMMITTED a competing writer waits and rechecks availability after the first commits. Return 409 for an occupied slot. Roll back failed writes, release the client in finally and publish queue changes only after commit.
 - Pair confirmed with booked, in_progress with in_progress and completed with completed. Only confirmed may become cancelled, with cancelled_at at or after booked_at and slot returned to available. Reject terminal edits. CHECK constraints validate individual rows. They cannot enforce this cross-table agreement.
-- Serialize consultation starts with FOR UPDATE on the doctor before checking all that doctor's schedules for an in-progress appointment. All start paths must cooperate. A per-schedule unique index alone misses overlaps across dates. Create the consultation and update both states atomically. Require diagnosis and notes before completion.
+- Serialize consultation starts with pg_advisory_xact_lock(17001, doctor_id) in a separate statement at READ COMMITTED before checking all that doctor's schedules for an in-progress appointment. All start paths must cooperate. A per-schedule unique index alone misses overlaps across dates. Create the consultation and update both states atomically. Require diagnosis and notes before completion.
 - Restrict runtime audit privileges to INSERT and authorized SELECT. Deny modification and truncation. Keep credentials, clinical content and raw request bodies out of metadata and free-text reasons. Record failed anonymous logins in operational logs because no authenticated actor exists.
 - Freeze finalized clinical records. Before enabling corrections, approve a separate protected append-only revision store with record identity, version, previous and corrected content, actor, mandatory reason and timestamp. Limit access separately from operational admins and write revisions atomically. No revision table or correction endpoint has been added.
 
-## Index plan
+## Query indexes and verification
 
-Reuse all PK and UNIQUE indexes including the doctor/date and consultation appointment keys. Keep uq_slot_booking exactly as supplied. Each extra index increases storage and write work, especially when status changes.
+New installations use schema.sql. For existing databases run migrations/query-indexes.sql once in autocommit mode, with each statement separate. The concurrent builds allow normal writes. Verify indisvalid and indisready in pg_index. Keep the partial unique booking constraint and the existing doctor/date and consultation/appointment unique keys.
 
-| Proposed index | Query served |
+| Access pattern | Index |
 |---|---|
-| doctors(specialization, doctor_id) WHERE doctor_status = 'active' | Active specialty directory with stable ordering |
-| doctor_daily_schedule(schedule_date, doctor_id) | Calendar across doctors, since doctor/date uniqueness leads with doctor |
-| slots_book(schedule_id, slot_id) | Ordered queue for one schedule, reversing the required PK order |
-| appointments(schedule_id, appointment_status, slot_id) | Schedule lists, state filters and in-progress checks including historical schedules |
-| appointments(patient_id, booked_at DESC, appointment_id DESC) | Patient history with deterministic pagination |
-| prescriptions(consultation_id, issued_at DESC) | Visit prescription list |
-| medical_reports(consultation_id, uploaded_at DESC) | Visit file list |
-| audit_logs(created_at DESC, log_id DESC) | Latest events with stable pagination |
-| audit_logs(actor_role, actor_id, created_at DESC) | Activity by account |
+| Calendar for an open date | idx_open_schedule_date |
+| All slots in queue order | idx_slots_schedule_slot |
+| Count free slots, including zero on a full schedule | idx_available_slots |
+| Patient visits | idx_appointments_patient |
+| Doctor visits, schedule capacity checks including cancelled history, queue notifications | idx_appointments_schedule_slot |
+| Check for an ongoing visit | idx_appointments_in_progress |
+| Ordered prescription and report metadata | idx_prescriptions_visit, idx_reports_visit |
 
-Defer standalone low-cardinality status indexes. Index choices are workload hypotheses. No EXPLAIN ANALYZE or performance testing was performed.
+The schedule directory returns max_patients and available_slots together. Admin capacity indicators use these values without fetching individual queues. The visit summary uses two independent aggregates so a visit with multiple prescriptions and reports cannot multiply rows. Report contents are read only for downloads. Concurrent prescription and report inserts use shared appointment locks, which still block completion until commit.
+
+EXPLAIN (ANALYZE, BUFFERS) on temporary tables with 10,000 schedules, 200,000 slots and 100,000 appointments showed the following local buffer accesses. These synthetic measurements describe the tested data distribution. Real results depend on table statistics and selectivity.
+
+| Query | Before | After |
+|---|---:|---:|
+| Patient history | 894 | 72 |
+| Check for history above the new slot limit | 834 | 2 |
+| Prescription lookup | 637 | 3 |
+| Report metadata lookup | 736 | 3 |
+
+The calendar plan scanned only the small doctors table sequentially. It used indexed probes for schedules and availability. This can touch more cached buffers than a broad scan. Recheck the tradeoff after major changes in daily volume. The extra indexes add write and storage costs. Appointment history remains unpaginated to preserve the existing API.
 
 </details>
 dactor2@example.com
 dactor@example.com
+
+## Remote request logging
+
+Run npm ci and npm start from backend, with one Node primary per host. It starts two workers. Set NODE_ENV=production, OTEL_SERVICE_NAME=hospital-api and APPLICATIONINSIGHTS_CONNECTION_STRING in the host environment alongside the existing database and JWT settings. Use the full connection string from the Application Insights resource for regional endpoints. Keep .env out of Git.
+
+Workers batch request summaries in memory. Status 0 indicates an interrupted response. Offline disk storage is disabled, so an extended outage can lose logs. In Application Insights Logs, run
+
+```kusto
+traces
+| where timestamp > ago(30m) and message == "HTTP request"
+| project timestamp, cloud_RoleInstance, customDimensions
+| order by timestamp desc
+```

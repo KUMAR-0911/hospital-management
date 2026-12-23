@@ -64,7 +64,8 @@ CREATE TABLE prescriptions (
 CREATE TABLE medical_reports (
   report_id serial PRIMARY KEY,
   consultation_id int NOT NULL REFERENCES consultations,
-  file_path text UNIQUE NOT NULL, content bytea NOT NULL,
+  file_path text UNIQUE NOT NULL, -- Legacy unique key, not a filesystem location
+  content bytea NOT NULL,
   uploaded_at timestamptz DEFAULT now()
 );
 CREATE TABLE audit_logs (
@@ -79,4 +80,12 @@ CREATE TABLE audit_logs (
   request_id uuid NOT NULL,
   created_at timestamptz DEFAULT now()
 );
+CREATE INDEX idx_open_schedule_date ON doctor_daily_schedule (schedule_date, doctor_id) WHERE schedule_status = 'open';
+CREATE INDEX idx_slots_schedule_slot ON slots_book (schedule_id, slot_id);
+CREATE INDEX idx_appointments_patient ON appointments (patient_id);
+CREATE INDEX idx_appointments_schedule_slot ON appointments (schedule_id, slot_id);
+CREATE INDEX idx_appointments_in_progress ON appointments (schedule_id) WHERE appointment_status = 'in_progress';
+CREATE INDEX idx_prescriptions_visit ON prescriptions (consultation_id, prescription_id);
+CREATE INDEX idx_reports_visit ON medical_reports (consultation_id, report_id);
+CREATE INDEX idx_available_slots ON slots_book (schedule_id) WHERE slot_status = 'available';
 COMMIT;
