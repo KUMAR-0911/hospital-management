@@ -1,0 +1,431 @@
+.portal-head .account {
+  position: relative;
+  z-index: 3;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.account summary {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  text-decoration: none;
+  color: var(--ink);
+  text-transform: capitalize;
+  font-size: 15px;
+  list-style: none;
+}
+.account summary::-webkit-details-marker {
+  display: none;
+}
+.account summary > i {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: #dff7f2;
+  color: #00695d;
+}
+.account summary > i.admin {
+  background: #f0eaff;
+  color: #6531ac;
+}
+.account button {
+  position: absolute;
+  top: 110%;
+  right: 0;
+  width: 140px;
+  max-width: none;
+  box-shadow: 0 5px 25px #112c4d22;
+}
+.portal-head .account button:hover {
+  background: var(--navy);
+}
+.account small,
+.portal strong small,
+.capacity-note small,
+.schedule-form label small,
+.editor label small {
+  display: block;
+  font-size: 14px;
+  font-weight: 400;
+  color: var(--secondary);
+}
+.portal .page-title p {
+  margin: 5px 0 12px;
+}
+.portal .page-title h1 {
+  letter-spacing: -0.05em;
+}
+.portal button.link,
+.switch button.link {
+  text-decoration: none;
+  font-weight: 700;
+}
+.portal button.link:hover,
+.switch button.link:hover {
+  text-decoration: underline;
+}
+.portal .slots button {
+  border: 1px solid var(--line);
+  height: 58px;
+  color: var(--ink);
+  font-size: 17px;
+}
+.portal .slots button[aria-pressed='true'] {
+  color: white;
+  background: var(--primary);
+}
+.legend,
+.legend span {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  color: var(--secondary);
+}
+.legend {
+  gap: 18px;
+  flex-wrap: wrap;
+}
+.legend span:before {
+  content: '';
+  width: 12px;
+  height: 12px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+.legend span:nth-child(2):before {
+  background: var(--primary);
+}
+.legend span:last-child:before {
+  background: #e4e9f0;
+}
+.portal .selection .panel > .doctor-name .portrait b,
+.summary-strip .portrait b {
+  width: 82px;
+  height: 82px;
+  font-size: 27px;
+}
+.portal .selection .panel > .doctor-name h3 {
+  font-size: 24px;
+}
+.table-head select {
+  max-width: 220px;
+  background: transparent;
+  border: none;
+  margin: 0;
+}
+.portal .queue-tools {
+  display: grid;
+  gap: 14px;
+}
+.queue-tools label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.queue-tools input {
+  width: 175px;
+  margin: 0;
+  min-height: 36px;
+  padding: 5px 9px;
+}
+.queue-tools dl div {
+  padding: 22px;
+}
+.queue-tools dd {
+  color: var(--ink);
+  font-weight: 700;
+}
+.portal .visit-tools {
+  font-size: 14px;
+  margin: 6px 0;
+}
+.portal .featured .doctor-name,
+.patient-strip .doctor-name {
+  flex: 0 1 auto;
+}
+.portal .featured .inset {
+  flex: 0 1 auto;
+  gap: 32px;
+}
+.portal .featured .inset > button {
+  background: white;
+}
+.portal .featured .inset > button:hover {
+  background: #ffebee;
+}
+.portal .summary-strip {
+  background: #eeeaff;
+}
+.portal .patient-strip {
+  padding: 24px;
+  border-radius: 14px;
+}
+.portal .clinical-grid {
+  display: grid;
+  grid-template-columns: 1.2fr 1fr;
+  gap: 24px;
+  min-width: 0;
+}
+.portal .clinical-grid:has(#finish-visit) {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.clinical-grid p {
+  white-space: pre-wrap;
+}
+.clinical-grid form + form {
+  margin-top: 22px;
+  border-top: 1px solid var(--line);
+  padding-top: 18px;
+}
+.clinical-grid form:not(#finish-visit) button {
+  justify-self: start;
+  background: #eaf1ff;
+  color: var(--primary);
+}
+.clinical-grid form:not(#finish-visit) button:hover {
+  background: #d6e5ff;
+}
+.clinical-grid form {
+  gap: 14px;
+}
+.clinical-grid #finish-visit textarea {
+  min-height: 115px;
+}
+.uploader {
+  position: relative;
+  display: grid;
+  justify-items: center;
+  padding: 22px 10px;
+  margin-top: 10px;
+  text-align: center;
+  border: 2px dashed #c4d2e5;
+  border-radius: 12px;
+  background: #f5f8fc;
+  font-weight: 400;
+  font-size: 14px;
+  color: var(--secondary);
+}
+.uploader b,
+.uploader svg {
+  color: var(--primary);
+}
+.uploader input {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+  height: 100%;
+}
+.uploader:focus-within {
+  outline: 3px solid var(--primary);
+}
+.portal .capacity-note,
+.cancel-info,
+.danger-zone {
+  display: block;
+  margin-top: 18px;
+  padding: 18px;
+  border-radius: 12px;
+  background: #dff7f2;
+  color: var(--green);
+}
+.portal .cancel-info {
+  background: #fff1e9;
+  color: var(--ink);
+  margin: 22px 0;
+}
+.cancel-info .row {
+  margin-top: 18px;
+}
+.portal .danger-zone {
+  background: #fff0f2;
+  color: #a0273d;
+  margin-top: 0;
+}
+.danger-zone p {
+  margin: 6px 0 12px;
+}
+.portal dialog form {
+  margin-top: 24px;
+}
+.portal dialog:not(.editor) button.danger {
+  background: #ac2947;
+  color: white;
+}
+.portal dialog::backdrop {
+  background: linear-gradient(transparent 88px, #f5f8fc 88px);
+}
+.portal dialog {
+  margin: max(100px, 12vh) auto auto;
+  max-height: calc(100dvh - max(116px, 14vh));
+  overflow: auto;
+}
+.portal .editor .filters {
+  display: grid;
+}
+.portal .focus-card h1,
+.portal dialog h2 {
+  font-size: 32px;
+  margin: 12px 0 22px;
+}
+.portal .schedule-form label small,
+.portal .editor label small {
+  margin-top: 6px;
+}
+.portal .schedule-date {
+  border-radius: 18px 18px 0 0;
+}
+.portal .schedule-form {
+  border-radius: 0 0 18px 18px;
+}
+.load-bar {
+  display: grid;
+  gap: 6px;
+  font-size: 14px;
+  min-width: 130px;
+}
+.load-bar progress {
+  appearance: none;
+  background: #edf1f7;
+  width: 135px;
+  height: 7px;
+  border-radius: 8px;
+  overflow: hidden;
+  border: none;
+}
+.load-bar progress::-webkit-progress-bar {
+  background: #edf1f7;
+}
+.load-bar progress::-webkit-progress-value {
+  background: #159d87;
+  border-radius: 8px;
+}
+.load-bar progress::-moz-progress-bar {
+  background: #159d87;
+}
+.date-icon {
+  display: grid;
+  place-items: center;
+  color: var(--primary);
+  background: #eaf1ff;
+  border-radius: 10px;
+  width: 48px;
+  height: 48px;
+}
+.portal .directory {
+  padding-block: 22px;
+}
+.portal .directory + .directory {
+  border-top: 1px solid #f1f4fa;
+  border-radius: 0;
+}
+.portal .directory .doctor-name {
+  flex: 1 1 180px;
+}
+.portal .doctor-name h3 {
+  font-size: 18px;
+}
+.portal .doctor-name {
+  font-size: 15px;
+}
+.portal .daily-list > select {
+  background: #f5f8fc;
+  margin-block: 20px;
+}
+@media (max-width: 820px) {
+  .portal .clinical-grid,
+  .portal .clinical-grid:has(#finish-visit) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .portal .account summary {
+    gap: 6px;
+  }
+  .portal .queue-tools dl div {
+    padding: 12px;
+  }
+  .portal .account summary > i {
+    width: 34px;
+    height: 34px;
+  }
+  .portal dialog {
+    margin: 16px auto;
+    max-height: calc(100dvh - 32px);
+  }
+}
+
+.portal .doctor-card button.outline,
+.portal .directory button.outline {
+  border: 0;
+  border-radius: 9px;
+}
+.portal .doctor-card button.outline:hover,
+.portal .directory button.outline:hover {
+  background: #d6e5ff;
+}
+.portal .selection .panel > .doctor-name {
+  margin-bottom: 28px;
+}
+.portal .selection .panel .row {
+  margin-bottom: 18px;
+}
+.portal .featured:not(.current-patient) {
+  background: var(--pale);
+}
+.portal .current-patient {
+  background: white;
+}
+.portal .account summary {
+  white-space: nowrap;
+}
+.clinical-grid h3 {
+  margin-top: 16px;
+}
+.portal .selection .panel h2 {
+  margin-top: 0;
+}
+.portal .visit-table td {
+  padding-block: 9px;
+}
+.portal .table-head {
+  margin: 24px 0 12px;
+}
+.portal .table-head h2 {
+  margin: 0;
+}
+.portal .visit-table td .doctor-name h3 {
+  font-size: 16px;
+}
+.portal .visit-table td .doctor-name {
+  font-size: 14px;
+}
+.portal .visit-table .portrait b {
+  width: 44px;
+  height: 44px;
+}
+.portal .visit-tools {
+  min-height: 38px;
+}
+.portal .visit-tools button {
+  min-height: 32px;
+}
+@media (min-width: 1101px) {
+  .portal .queue-tools {
+    position: relative;
+  }
+  .portal .queue-tools label {
+    position: absolute;
+    right: 206px;
+    top: -75px;
+    font-size: 14px;
+  }
+}
+@media (max-width: 600px) {
+  .portal .table-head select {
+    max-width: 100%;
+  }
+}
