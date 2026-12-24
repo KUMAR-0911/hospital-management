@@ -2,7 +2,7 @@ name: Hospital frontend
 
 on:
   push:
-    branches: [main, frontend-azure]
+    branches: [main, frontend, frontend-azure]
     paths: ['frontend/**', '.github/workflows/frontend.yml']
   pull_request:
     branches: [main]
@@ -11,6 +11,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 concurrency:
   group: frontend-${{ github.ref }}
@@ -41,3 +42,29 @@ jobs:
           curl -fsS --retry 12 --retry-all-errors --retry-delay 1 --max-time 5 \
             "http://$ip:3000/" -o page.html
           grep -Fq 'data-api-url="https://api.example/api/v1"' page.html
+
+      - name: Sign in to Azure
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.DEPLOY_FRONTEND == 'true'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Publish tested image and update Azure Container App
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.DEPLOY_FRONTEND == 'true'
+        env:
+          REGISTRY: ${{ vars.ACR_NAME }}
+          GROUP: ${{ vars.FRONTEND_RESOURCE_GROUP }}
+          APP: ${{ vars.FRONTEND_APP_NAME }}
+          REPOSITORY: ${{ vars.FRONTEND_IMAGE }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${REGISTRY:?}" "${GROUP:?}" "${APP:?}" "${REPOSITORY:?}"
+          server=$(az acr show --name "$REGISTRY" --query loginServer -o tsv)
+          az acr login --name "$REGISTRY"
+          image="$server/$REPOSITORY:$GITHUB_SHA"
+          docker tag hospital-frontend:ci "$image"
+          docker push "$image"
+          az containerapp update --resource-group "$GROUP" --name "$APP" --image "$image" --output none

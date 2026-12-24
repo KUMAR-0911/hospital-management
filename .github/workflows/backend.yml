@@ -11,6 +11,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 concurrency:
   group: backend-${{ github.ref }}
@@ -50,3 +51,29 @@ jobs:
             sleep 1
           done
           exit 1
+
+      - name: Sign in to Azure
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.DEPLOY_BACKEND == 'true'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Publish tested image and update Azure Container App
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.DEPLOY_BACKEND == 'true'
+        env:
+          REGISTRY: ${{ vars.ACR_NAME }}
+          GROUP: ${{ vars.BACKEND_RESOURCE_GROUP }}
+          APP: ${{ vars.BACKEND_APP_NAME }}
+          REPOSITORY: ${{ vars.BACKEND_IMAGE }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${REGISTRY:?}" "${GROUP:?}" "${APP:?}" "${REPOSITORY:?}"
+          server=$(az acr show --name "$REGISTRY" --query loginServer -o tsv)
+          az acr login --name "$REGISTRY"
+          image="$server/$REPOSITORY:$GITHUB_SHA"
+          docker tag hospital-backend:ci "$image"
+          docker push "$image"
+          az containerapp update --resource-group "$GROUP" --name "$APP" --image "$image" --output none
