@@ -1,8 +1,20 @@
 ﻿# Hospital backend
 
-This guide uses Windows PowerShell, Node.js 22 or newer, PostgreSQL and pgAdmin 4.
-PostgreSQL runs the database. Use pgAdmin to create the database, run SQL and inspect records.
-You can close pgAdmin while the backend runs. Keep the PostgreSQL service running.
+## Neon and deployment
+
+The five-minute reservation migration was applied and verified on the configured Neon database (`neondb`, schema `public`) on 2026-12-31. **Skip both schema.sql and migrations/holds.sql on that database.** The previous API expects lowercase slot states and is incompatible with this schema.
+
+- **Existing Neon database** ? Set the backend's `DATABASE_URL` to the Neon connection string, including its TLS settings. Keep the URL in backend secrets. For local development against Neon, follow steps 1 and 4 through 6 using the Neon URL. Local PostgreSQL and pgAdmin are optional.
+- **Empty database** ? Run [schema.sql](schema.sql) once. It already includes reservations.
+- **Another database on the previous schema** ? Follow the [upgrade instructions](#upgrade-from-the-previous-schema) before deploying.
+
+Push both application changes to `main` together. The [backend workflow](../.github/workflows/backend.yml) and [frontend workflow](../.github/workflows/frontend.yml) build and smoke-test affected images independently. Azure deployment requires the corresponding GitHub variables `DEPLOY_BACKEND` and `DEPLOY_FRONTEND` set to `true`. Neither workflow applies SQL migrations.
+
+Verify both Azure revisions before reopening booking. With a test patient and a designated test slot, reserve and release the slot, then refresh to check that it is available again.
+
+## Local setup
+
+The following instructions use Windows PowerShell, Node.js 22 or newer, PostgreSQL and pgAdmin 4. When using a local database, keep PostgreSQL running after closing pgAdmin.
 
 ## Start the server after the first setup
 
@@ -74,11 +86,11 @@ WHERE table_schema = 'public' AND table_type = 'BASE TABLE';
 Run these commands from the backend terminal. The first preserves an existing file. The second prints a new random JWT secret for the initial setup.
 
 ```powershell
-if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+if (-not (Test-Path .env)) { New-Item -ItemType File -Path .env }
 node -e "console.log(require('node:crypto').randomBytes(48).toString('hex'))"
 ```
 
-Open `backend/.env` in VS Code. Replace the placeholders below and save the file.
+Open `backend/.env` in VS Code. The example below uses local PostgreSQL. For Neon, keep the Neon URL in place of the localhost example.
 
 ```dotenv
 PORT=5000
@@ -86,7 +98,7 @@ DATABASE_URL=postgresql://postgres:YOUR_POSTGRES_PASSWORD@localhost:5432/hospita
 JWT_SECRET=PASTE_GENERATED_SECRET_HERE
 ```
 
-- Use the PostgreSQL credentials from step 2 in DATABASE_URL. Encode special characters in the URL password, for example `@` becomes `%40` and `#` becomes `%23`. Enter the original password in pgAdmin.
+- For local PostgreSQL, use the credentials from step 2 in DATABASE_URL. Encode special characters in the URL password, for example `@` becomes `%40` and `#` becomes `%23`. Enter the original password in pgAdmin.
 - JWT_SECRET must contain at least 32 characters. Keep the generated value across restarts.
 - Keep credentials in `.env` only. Never commit it or paste secrets into screenshots.
 

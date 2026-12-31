@@ -11,6 +11,12 @@ Set `NEXT_PUBLIC_API_URL` in the frontend container environment to the deployed 
 
 Use `npm.cmd run build` for a production build and `npm.cmd start` to serve it.
 
+## Deploying with Neon
+
+The portal uses the Express API for every database operation. Keep the Neon connection string exclusively on the backend. The reservation UI requires the matching API version. See [Neon and deployment](../backend/README.md#neon-and-deployment) for migration status and deployment requirements.
+
+After deployment, open a test schedule and select an available slot. Check that the countdown starts near five minutes and that **Release reservation** makes the slot available again. On **My appointments**, use **Refresh** to check the last successful update time.
+
 ## Client-side rendering
 
 Next.js serves a static shell. The app loads Careway in the browser with server rendering disabled. The directory and all private data are fetched from the browser. No API connection is needed to build. Sign-in, booking, schedules, appointments and records load on demand. The signed-in views share one doctor directory per session. React state owns the current visit, schedule and booking selections. The useData hook handles fetching and refreshes, and useAction prevents duplicate submissions.
