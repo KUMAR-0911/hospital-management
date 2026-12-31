@@ -1,5 +1,3 @@
-import cluster from 'node:cluster'
-import { createAdapter } from '@socket.io/cluster-adapter'
 import { Server } from 'socket.io'
 import { allowOrigin } from './config/origins.js'
 import jwt from 'jsonwebtoken'
@@ -16,7 +14,6 @@ export function attachRealtime(server, app) {
     serveClient: false,
     allowRequest: (req, done) => done(null, allowOrigin(req.headers.origin))
   })
-  if (cluster.isWorker) io.adapter(createAdapter())
   app.locals.io = io
   io.use(async (socket, next) => {
     try {

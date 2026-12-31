@@ -45,7 +45,7 @@ jobs:
             "http://$ip:5000/api/v1/doctors"
           grep -Fiq 'access-control-allow-origin: https://portal.example' headers.txt
           for attempt in {1..10}; do
-            if [ "$(docker logs smoke | grep -c 'Server running on port')" -eq 2 ]; then
+            if [ "$(docker logs smoke | grep -c 'Server running on port')" -eq 1 ]; then
               exit 0
             fi
             sleep 1
