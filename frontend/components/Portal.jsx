@@ -7,7 +7,6 @@ import { useData } from '../hooks/useData'
 
 import { Brand } from './Brand'
 import dynamic from 'next/dynamic'
-import { LiveUpdates } from '../hooks/LiveUpdates'
 
 const loading = () => (
   <div
@@ -183,16 +182,14 @@ export default function Portal({ session, expire, signOut }) {
             remember={remember}
           />
         ) : (
-          <LiveUpdates token={session.token}>
-            <Visits
-              directory={directory}
-              navigate={navigate}
-              api={api}
-              doctor={role === 'doctor'}
-              history={page === 2}
-              date={date}
-            />
-          </LiveUpdates>
+          <Visits
+            directory={directory}
+            navigate={navigate}
+            api={api}
+            doctor={role === 'doctor'}
+            history={page === 2}
+            date={date}
+          />
         )}
       </main>
     </>

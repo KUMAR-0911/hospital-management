@@ -33,7 +33,13 @@ CREATE TABLE doctor_daily_schedule (
 CREATE TABLE slots_book (
   schedule_id int REFERENCES doctor_daily_schedule,
   slot_id int CHECK(slot_id > 0),
-  slot_status text NOT NULL DEFAULT 'available' CHECK(slot_status IN ('available','booked','in_progress','completed')),
+  slot_status text NOT NULL DEFAULT 'AVAILABLE' CHECK(slot_status IN ('AVAILABLE','HELD','BOOKED')),
+  held_by int REFERENCES patients(patient_id),
+  held_until timestamptz,
+  CONSTRAINT valid_hold CHECK (
+    (slot_status='HELD' AND held_by IS NOT NULL AND held_until IS NOT NULL)
+    OR (slot_status<>'HELD' AND held_by IS NULL AND held_until IS NULL)
+  ),
   PRIMARY KEY(slot_id,schedule_id)
 );
 CREATE TABLE appointments (
@@ -87,5 +93,7 @@ CREATE INDEX idx_appointments_schedule_slot ON appointments (schedule_id, slot_i
 CREATE INDEX idx_appointments_in_progress ON appointments (schedule_id) WHERE appointment_status = 'in_progress';
 CREATE INDEX idx_prescriptions_visit ON prescriptions (consultation_id, prescription_id);
 CREATE INDEX idx_reports_visit ON medical_reports (consultation_id, report_id);
-CREATE INDEX idx_available_slots ON slots_book (schedule_id) WHERE slot_status = 'available';
+CREATE UNIQUE INDEX uq_patient_hold ON slots_book(held_by) WHERE slot_status='HELD';
+CREATE INDEX idx_hold_expiry ON slots_book(held_until) WHERE slot_status='HELD';
+CREATE INDEX idx_available_slots ON slots_book (schedule_id) WHERE slot_status = 'AVAILABLE';
 COMMIT;

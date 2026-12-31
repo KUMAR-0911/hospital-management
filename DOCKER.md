@@ -6,7 +6,7 @@ Build the backend from the repository root.
 docker build -t hospital-backend:latest ./backend
 ```
 
-Push the image to your registry and deploy on port 5000. Set DATABASE_URL, JWT_SECRET, NODE_ENV, APPLICATIONINSIGHTS_CONNECTION_STRING and CORS_ORIGIN at runtime. Enable WebSocket upgrades.
+Push the image to your registry and deploy on port 5000. Set DATABASE_URL, JWT_SECRET, NODE_ENV, APPLICATIONINSIGHTS_CONNECTION_STRING and CORS_ORIGIN at runtime. Apply the holds migration before deploying this release to an existing database. See backend/README.md.
 
 Build the frontend once. Docker excludes frontend/.env.
 

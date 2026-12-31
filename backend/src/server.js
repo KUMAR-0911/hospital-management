@@ -15,10 +15,23 @@ if (!secret || secret.trim().length < 32) {
 const { startTelemetry, stopTelemetry } = await import('./telemetry.js')
 await startTelemetry()
 const { app } = await import('./app.js')
-const { attachRealtime } = await import('./realtime.js')
+const { expireHolds } = await import('./routes/bookings.js')
 const { pool } = await import('./config/database.js')
 const server = createServer(app)
-attachRealtime(server, app)
+let cleaning = false
+async function cleanup() {
+  if (cleaning) return
+  cleaning = true
+  try {
+    await expireHolds()
+  } catch (error) {
+    console.error('Hold cleanup failed', error.code)
+  } finally {
+    cleaning = false
+  }
+}
+void cleanup()
+const timer = setInterval(cleanup, 30_000)
 server.listen(port, () => {
   console.log('Server running on port', server.address().port)
 })
@@ -26,7 +39,8 @@ let closing = false
 async function close() {
   if (closing) return
   closing = true
-  await app.locals.io.close()
+  clearInterval(timer)
+  await new Promise(resolve => server.close(resolve))
   await pool.end()
   await stopTelemetry()
   process.exit(0)

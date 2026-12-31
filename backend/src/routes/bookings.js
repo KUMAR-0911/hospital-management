@@ -1,5 +1,5 @@
+import { rateLimit } from 'express-rate-limit'
 import { Router } from 'express'
-import { queueChanged } from '../realtime.js'
 import { z } from 'zod'
 import { pool } from '../config/database.js'
 import { handleError } from '../middleware/error.js'
@@ -61,7 +61,7 @@ bookings.get('/schedules/doctors', authenticate, authorize('patient', 'admin'), 
     `SELECT d.doctor_id, d.name, d.specialization, s.schedule_id, s.schedule_date::text,
             s.max_patients,
             (SELECT count(*)::int FROM slots_book b
-             WHERE b.schedule_id = s.schedule_id AND b.slot_status = 'available') AS available_slots
+             WHERE b.schedule_id = s.schedule_id AND (b.slot_status='AVAILABLE' OR b.held_until<=statement_timestamp())) AS available_slots
      FROM doctor_daily_schedule s
      JOIN doctors d USING (doctor_id)
      WHERE s.schedule_date = $1 AND s.schedule_date >= ${today}
@@ -84,13 +84,17 @@ bookings.get('/schedules/doctors', authenticate, authorize('patient', 'admin'), 
   res.json(rows)
 })
 
-bookings.get('/schedules/:schedule_id/slots', async (req, res) => {
+bookings.get('/schedules/:schedule_id/slots', authenticate, async (req, res) => {
   const scheduleId = param.parse(req.params.schedule_id)
   const { rows } = await pool.query(
-    `SELECT slot_id,slot_status FROM slots_book JOIN doctor_daily_schedule USING(schedule_id)
+    `SELECT slot_id,
+       CASE WHEN held_until<=statement_timestamp() THEN 'AVAILABLE' ELSE slot_status END AS slot_status,
+       CASE WHEN held_by=$2 AND held_until>statement_timestamp() THEN ${expiry} END AS held_until,
+       statement_timestamp() AS server_time
+     FROM slots_book JOIN doctor_daily_schedule USING(schedule_id)
      WHERE schedule_id=$1 AND schedule_status='open'
        AND schedule_date>=${today}
-     ORDER BY slot_id`, [scheduleId])
+     ORDER BY slot_id`, [scheduleId, req.user.role==='patient' ? req.user.id : null])
   res.json(rows)
 })
 
@@ -111,6 +115,15 @@ bookings.patch('/schedules/:id', authenticate, admin, async (req, res) => {
     }
     const size = input.max_patients
     const previous = rows[0].max_patients
+    if (!size || size < previous) {
+      const held = await db.query(
+        `SELECT 1 FROM slots_book WHERE schedule_id=$1 AND slot_id>$2
+         AND slot_status='HELD' AND held_until>clock_timestamp() LIMIT 1`, [key, size ?? 0])
+      if (held.rowCount) {
+        await db.query('ROLLBACK')
+        return res.status(409).json({ message: 'Slots have active reservations' })
+      }
+    }
     if (size) {
       if (size < previous) {
         const history = await db.query(
@@ -145,12 +158,39 @@ bookings.patch('/schedules/:id', authenticate, admin, async (req, res) => {
   }
 })
 
-bookings.post('/appointments', authenticate, authorize('patient'), async (req, res) => {
-  const { schedule_id, slot_id, date } = z.object({
-    schedule_id: id,
-    slot_id: id,
-    date: z.iso.date().optional()
-  }).parse(req.body)
+// Preserve PostgreSQL microseconds for exact comparisons on retries and delayed releases.
+const expiry = `to_char(held_until AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`
+const clearHold = "slot_status='AVAILABLE', held_by=NULL, held_until=NULL"
+export function expireHolds() {
+  return pool.query(`UPDATE slots_book SET ${clearHold}
+    WHERE slot_status='HELD' AND held_until<=statement_timestamp()`)
+}
+
+const patient = authorize('patient')
+const limit = rateLimit({
+  windowMs: 60_000, limit: 30, keyGenerator: req => String(req.user.id),
+  standardHeaders: true, legacyHeaders: false
+})
+const target = z.strictObject({ schedule_id: id, slot_id: id })
+const reservation = target.extend({ held_until: z.iso.datetime({ precision: 6 }) })
+
+bookings.delete('/holds', authenticate, patient, async (req, res) => {
+  const { schedule_id, slot_id, held_until } = reservation.parse(req.body)
+  const released = await pool.query(
+    `UPDATE slots_book SET ${clearHold} WHERE schedule_id=$1 AND slot_id=$2
+     AND slot_status='HELD' AND held_by=$3 AND held_until=$4 AND held_until>clock_timestamp()`,
+    [schedule_id, slot_id, req.user.id, held_until])
+  if (!released.rowCount) return res.status(409).json({ message: 'Reservation no longer available' })
+  res.sendStatus(204)
+})
+
+bookings.post('/holds', authenticate, patient, limit, (req, res) => reserve(req, res, false))
+bookings.post('/appointments', authenticate, patient, limit, (req, res) => reserve(req, res, true))
+
+async function reserve(req, res, confirm) {
+  const schema = confirm ? reservation.extend({ date: z.iso.date().optional() }) : target
+  const { schedule_id, slot_id, date, held_until } = schema.parse(req.body)
+  const args = [schedule_id, slot_id, req.user.id]
   const db = await pool.connect()
   try {
     await db.query('BEGIN')
@@ -169,34 +209,54 @@ bookings.post('/appointments', authenticate, authorize('patient'), async (req, r
       await db.query('ROLLBACK')
       return res.status(409).json({ message: 'Schedule unavailable' })
     }
-    const { rows } = await db.query(
-      `WITH claimed AS (
-         UPDATE slots_book SET slot_status='booked'
-         WHERE schedule_id=$1 AND slot_id=$2 AND slot_status='available'
-         RETURNING schedule_id, slot_id
-       )
-       INSERT INTO appointments(schedule_id,slot_id,patient_id)
-       SELECT schedule_id, slot_id, $3 FROM claimed RETURNING *`,
-      [schedule_id, slot_id, req.user.id])
-    if (!rows.length) {
+    if (!confirm) {
+      // Roll back the switch if the destination is unavailable.
+      await db.query(`UPDATE slots_book SET ${clearHold}
+        WHERE (schedule_id,slot_id)<>($1,$2) AND slot_status='HELD' AND held_by=$3`, args)
+    }
+    const resultSlot = confirm
+      ? await db.query(
+          `WITH claimed AS (
+             UPDATE slots_book SET slot_status='BOOKED', held_by=NULL, held_until=NULL
+             WHERE schedule_id=$1 AND slot_id=$2 AND slot_status='HELD'
+               AND held_by=$3 AND held_until=$4 AND held_until>clock_timestamp()
+             RETURNING schedule_id,slot_id
+           )
+           INSERT INTO appointments(schedule_id,slot_id,patient_id)
+           SELECT schedule_id,slot_id,$3 FROM claimed RETURNING *`, [...args, held_until])
+      : await db.query(
+          `UPDATE slots_book SET slot_status='HELD', held_by=$3,
+             held_until=CASE WHEN held_by=$3 AND held_until>clock_timestamp()
+               THEN held_until ELSE clock_timestamp()+interval '5 minutes' END
+           WHERE schedule_id=$1 AND slot_id=$2
+             AND (slot_status='AVAILABLE' OR held_by=$3 OR held_until<=clock_timestamp())
+           RETURNING schedule_id,slot_id,${expiry} AS held_until,clock_timestamp() AS server_time`, args)
+    if (!resultSlot.rowCount) {
       await db.query('ROLLBACK')
-      return res.status(409).json({ message: 'Slot unavailable' })
+      return res.status(409).json({ message: 'Slot unavailable or reservation expired' })
     }
     await db.query('COMMIT')
-    void queueChanged(req, schedule_id, schedule.doctor_id, req.user.id)
-    res.status(201).json(rows[0])
+    res.status(confirm ? 201 : 200).json(resultSlot.rows[0])
   } catch (error) {
     await db.query('ROLLBACK')
+    if (error.code === '40P01') return res.status(409).json({ message: 'Concurrent change. Please retry.' })
     throw error
   } finally {
     db.release()
   }
-})
+}
 
 bookings.get('/appointments', authenticate, authorize('patient','doctor'), async (req, res) => {
+  const queue = req.user.role === 'patient' ? `,
+    CASE WHEN a.appointment_status='confirmed' AND s.schedule_date=${today} THEN
+      (SELECT min(q.slot_id) FROM appointments q WHERE q.schedule_id=a.schedule_id
+       AND q.appointment_status='in_progress') END AS current_slot,
+    CASE WHEN a.appointment_status='confirmed' AND s.schedule_date=${today} THEN
+      (SELECT count(*)::int FROM appointments q WHERE q.schedule_id=a.schedule_id
+       AND q.slot_id<a.slot_id AND q.appointment_status='confirmed') END AS earlier_waiting` : ''
   const owner = req.user.role === 'doctor' ? 's.doctor_id' : 'a.patient_id'
   const { rows } = await pool.query(
-    `SELECT a.*, s.doctor_id, s.schedule_date::text, c.consultation_id
+    `SELECT a.*, s.doctor_id, s.schedule_date::text, c.consultation_id${queue}
      FROM appointments a
      JOIN doctor_daily_schedule s USING (schedule_id)
      LEFT JOIN consultations c USING (appointment_id)
@@ -221,14 +281,13 @@ bookings.patch('/appointments/:id/cancel', authenticate, authorize('patient'), a
       return res.status(409).json({ message: 'Appointment cannot be cancelled' })
     }
     const released = await db.query(
-      "UPDATE slots_book SET slot_status='available' WHERE schedule_id=$1 AND slot_id=$2 AND slot_status='booked'",
+      "UPDATE slots_book SET slot_status='AVAILABLE' WHERE schedule_id=$1 AND slot_id=$2 AND slot_status='BOOKED'",
       [rows[0].schedule_id, rows[0].slot_id])
     if (!released.rowCount) {
       await db.query('ROLLBACK')
       return res.status(409).json({ message: 'Slot is not booked' })
     }
     await db.query('COMMIT')
-    void queueChanged(req, rows[0].schedule_id, rows[0].doctor_id, req.user.id)
     res.sendStatus(204)
   } catch (error) {
     await db.query('ROLLBACK')

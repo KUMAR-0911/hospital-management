@@ -2,10 +2,9 @@ import { useCallback, useState } from 'react'
 import { Upload } from 'lucide-react'
 import { useData, useAction } from '../hooks/useData'
 import { State, Feedback, TextField, field } from './Common'
-export function RecordView({ api, id, edit, live, refresh }) {
+export function RecordView({ api, id, edit, updated, refresh }) {
   const record = useData(
-    useCallback((signal) => api.record(id, signal), [api, id]),
-    live ? 'record:' + id : undefined,
+    useCallback((signal) => api.record(id, signal), [api, id, updated]),
   )
   const data = record.data
   const action = useAction()
@@ -14,6 +13,7 @@ export function RecordView({ api, id, edit, live, refresh }) {
   const editing = edit && data?.appointment_status === 'in_progress'
   return (
     <>
+      <button className="link" onClick={reload}>Refresh record</button>
       <State query={record} />
       {data && (
         <fieldset disabled={action.busy} className="clinical-grid">

@@ -446,15 +446,6 @@ header nav button {
 .visit-tools {
   margin: 6px 0 12px;
 }
-.connected:before {
-  content: '';
-  display: inline-block;
-  border-radius: 50%;
-  width: 10px;
-  height: 10px;
-  background: #247748;
-  margin-right: 8px;
-}
 .visit .inset p {
   margin: 0;
 }

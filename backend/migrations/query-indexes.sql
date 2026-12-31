@@ -6,4 +6,4 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_appointments_schedule_slot ON appoin
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_appointments_in_progress ON appointments (schedule_id) WHERE appointment_status = 'in_progress';
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_prescriptions_visit ON prescriptions (consultation_id, prescription_id);
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_reports_visit ON medical_reports (consultation_id, report_id);
-CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_available_slots ON slots_book (schedule_id) WHERE slot_status = 'available';
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_available_slots ON slots_book (schedule_id) WHERE slot_status = 'AVAILABLE';

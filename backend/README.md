@@ -159,16 +159,17 @@ Registration creates the account only. To appear in a day's scheduled doctor lis
 
 ## Scheduled doctors and confirmed bookings
 
-**Existing databases only.** Stop the API before updating an older database that uses the pending status.
-Back up the database first. From the backend folder, run this once in PowerShell using your PostgreSQL login.
+### Upgrade from the previous schema
+
+Back up the database and stop all API writers. From backend, run once against the existing database using your PostgreSQL credentials.
 
 ```powershell
-& "C:\Program Files\PostgreSQL\18\bin\psql.exe" -h localhost -p 5432 -U postgres -d hospital -v ON_ERROR_STOP=1 -f .\confirm-appointments.sql
-npm.cmd run dev
+psql -v ON_ERROR_STOP=1 -d hospital -f migrations/holds.sql
 ```
 
-This converts all pending appointments, including older ones, to confirmed and updates the status constraint and default.
-Fresh installations using the current schema.sql can skip this step.
+The migration expects the previous schema.sql constraints and confirmed appointment model. It takes an exclusive table lock and rewrites slot rows. Allow maintenance time and disk space. Lock acquisition times out after five seconds. A failure rolls back the migration. Resolve the reported issue before retrying. Verify counts and appointment histories before starting the new API and UI together. To revert after commit, restore the backup before resuming writes. Fresh installations use schema.sql alone.
+
+slots_book retains its composite key. AVAILABLE and BOOKED have null metadata. HELD requires held_by (patients foreign key) and held_until (timestamptz). uq_patient_hold allows one HELD row per patient, including expired rows until switched or reclaimed. idx_hold_expiry supports cleanup on startup and every 30 seconds. uq_slot_booking protects non-cancelled appointments. In-progress and completed slots become BOOKED with progress retained on appointments.
 
 Sign in as a patient or admin. In Postman use GET with `Authorization: Bearer <token>`.
 Replace YYYY-MM-DD with today or a future date in Asia/Kolkata.
@@ -185,14 +186,15 @@ Fully booked doctors appear with zero available slots. Past schedule searches an
 
 Use the schedule ID from the doctor search. For schedule 1, request
 `GET /api/v1/schedules/1/slots`. Past or cancelled schedules return an empty list.
-Choose an available slot and send both IDs to `POST /api/v1/appointments` with a patient token.
+All slot reads require authentication. Each row has slot_id, slot_status, server_time and held_until (null except for the current patient's active reservation). Expired reservations count as AVAILABLE immediately.
 
-```json
-{"schedule_id":1,"slot_id":2}
-```
+1. Send `POST /api/v1/holds` with a patient token and `{"schedule_id":1,"slot_id":2}`. HTTP 200 returns both IDs, server_time and held_until. A retry on an active hold keeps its original expiry. A successful switch replaces the previous hold in one transaction. A conflict rolls back the switch.
+2. Copy both IDs and the exact six-digit fractional UTC held_until string into the next request. Omit server_time. Use `DELETE /api/v1/holds` with that JSON body to release (204), or `POST /api/v1/appointments` to confirm (201 with the confirmed appointment). Confirmation also accepts an optional matching ISO date. The conditional update and appointment insert commit together.
+3. On 409 reload availability and appointment history before retrying. A stale release or repeated confirmation cannot alter a replacement reservation. Invalid bodies return 400. Hold and confirm share 30 attempts per authenticated patient per minute per API process (429). The database enforces ownership and uniqueness across processes.
+4. `GET /api/v1/appointments` returns only the caller's visits. For patients with confirmed visits today, current_slot is the first slot in progress or null and earlier_waiting counts earlier confirmed slots. Other patients' identities are omitted.
 
-The server checks the date stored in doctor_daily_schedule.
-A successful booking returns 201 with appointment_status set to confirmed. The slot becomes booked.
+For integration testing set TEST_DATABASE_URL to a local PostgreSQL test database with permission to create schemas. From backend run `node --test holds.test.js`. The test uses a random schema and starts two local servers.
+
 Only the patient who booked can cancel a confirmed appointment for today or later. Send PATCH /api/v1/appointments/:id/cancel without a body.
 A 204 response means the slot is available again. Past appointments and medical records remain readable by their participants.
 
@@ -227,9 +229,11 @@ For example, `/api/v1/consultations/7/reports/3` downloads report 3 from consult
 | GET | `/api/v1/doctors` | Public | List active doctors|
 | POST | `/api/v1/schedules` | Admin or doctor | Send `schedule_date` (YYYY-MM-DD) and `max_patients` (1–1000). Admins must include `doctor_id`. Doctors can only create their own schedules and may omit it. |
 | GET | `/api/v1/schedules/doctors` | Patient or admin | Lists all doctors scheduled on the specified day. **Required** `date` (YYYY-MM-DD). **Optional** `specialization`. |
-| GET | `/api/v1/schedules/:schedule_id/slots` | Public | Required `schedule_id` in the path |
+| GET | `/api/v1/schedules/:schedule_id/slots` | Authenticated | Required `schedule_id` in the path |
 | PATCH | `/api/v1/schedules/:id` | Admin | Send either `max_patients` or `{"schedule_status":"cancelled"}` |
-| POST | `/api/v1/appointments` | Patient | Book with `schedule_id` and `slot_id` |
+| POST | `/api/v1/holds` | Patient | Reserve schedule_id and slot_id |
+| DELETE | `/api/v1/holds` | Patient | Release using both IDs and held_until |
+| POST | `/api/v1/appointments` | Patient | Confirm using both IDs and held_until |
 | GET | `/api/v1/appointments` | Patient or doctor | View own appointment history |
 | PATCH | `/api/v1/appointments/:id/cancel` | Patient who booked | Cancel a confirmed appointment for today or later |
 
@@ -292,6 +296,8 @@ erDiagram
         int slot_id PK
         bigint schedule_id PK, FK
         varchar slot_status
+        int held_by FK
+        timestamptz held_until
     }
     appointments {
         bigint appointment_id PK
@@ -354,9 +360,9 @@ Each key listed independently determines the entire row. The first key is primar
 
 - Normalize and trim emails consistently before registration and login. UNIQUE alone is case sensitive. Consider a canonical-form CHECK per account table. Addresses can repeat across roles. Select a login context, verify the account and issue only its authenticated role. Only admins can register doctors.
 - Keep positive capacities and slot numbers. Generate slots with generate_series. Lock the schedule with FOR NO KEY UPDATE for resize, append higher numbers on growth and reject shrinking past any historical appointment. Freeze owner and date to preserve medical history. Reject schedule cancellation while confirmed or in-progress visits remain.
-- Use one pooled client per transaction. Lock doctor, schedule, slot and appointment in that order where applicable. Use FOR SHARE on stable parents during booking and claim the slot with a conditional UPDATE. Check active accounts, open schedule and hospital-local date. At READ COMMITTED a competing writer waits and rechecks availability after the first commits. Return 409 for an occupied slot. Roll back failed writes, release the client in finally and publish queue changes only after commit.
-- Pair confirmed with booked, in_progress with in_progress and completed with completed. Only confirmed may become cancelled, with cancelled_at at or after booked_at and slot returned to available. Reject terminal edits. CHECK constraints validate individual rows. They cannot enforce this cross-table agreement.
-- Serialize consultation starts with pg_advisory_xact_lock(17001, doctor_id) in a separate statement at READ COMMITTED before checking all that doctor's schedules for an in-progress appointment. All start paths must cooperate. A per-schedule unique index alone misses overlaps across dates. Create the consultation and update both states atomically. Require diagnosis and notes before completion.
+- Use one pooled client per transaction. Lock doctor, schedule, slot and appointment in that order where applicable. Use FOR SHARE on stable parents during booking and claim the slot with a conditional UPDATE. Check active accounts, open schedule and hospital-local date. At READ COMMITTED a competing writer waits and rechecks availability after the first commits. Return 409 for an occupied slot. Roll back failed writes, release the client in finally.
+- Keep confirmed, in_progress and completed slots BOOKED. Only confirmed may become cancelled, with cancelled_at at or after booked_at and slot returned to available. Reject terminal edits. CHECK constraints validate individual rows. They cannot enforce this cross-table agreement.
+- Serialize consultation starts with pg_advisory_xact_lock(17001, doctor_id) in a separate statement at READ COMMITTED before checking all that doctor's schedules for an in-progress appointment. All start paths must cooperate. A per-schedule unique index alone misses overlaps across dates. Create the consultation and update the appointment atomically. Require diagnosis and notes before completion.
 - Restrict runtime audit privileges to INSERT and authorized SELECT. Deny modification and truncation. Keep credentials, clinical content and raw request bodies out of metadata and free-text reasons. Record failed anonymous logins in operational logs because no authenticated actor exists.
 - Freeze finalized clinical records. Before enabling corrections, approve a separate protected append-only revision store with record identity, version, previous and corrected content, actor, mandatory reason and timestamp. Limit access separately from operational admins and write revisions atomically. No revision table or correction endpoint has been added.
 
@@ -370,7 +376,7 @@ New installations use schema.sql. For existing databases run migrations/query-in
 | All slots in queue order | idx_slots_schedule_slot |
 | Count free slots, including zero on a full schedule | idx_available_slots |
 | Patient visits | idx_appointments_patient |
-| Doctor visits, schedule capacity checks including cancelled history, queue notifications | idx_appointments_schedule_slot |
+| Doctor visits, schedule capacity checks including cancelled history, queue counts | idx_appointments_schedule_slot |
 | Check for an ongoing visit | idx_appointments_in_progress |
 | Ordered prescription and report metadata | idx_prescriptions_visit, idx_reports_visit |
 

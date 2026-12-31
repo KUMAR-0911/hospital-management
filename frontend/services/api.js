@@ -76,10 +76,14 @@ export function services(session, expire) {
       ),
     slots: (id, signal) => get('/schedules/' + id + '/slots', signal),
     visits: (signal) => get('/appointments', signal),
-    book: (s, slot_id) =>
+    hold: (schedule_id, slot_id) => request('/holds', 'POST', { schedule_id, slot_id }),
+    release: (schedule_id, slot_id, held_until) =>
+      request('/holds', 'DELETE', { schedule_id, slot_id, held_until }),
+    book: (s, slot_id, held_until) =>
       request('/appointments', 'POST', {
         schedule_id: s.schedule_id,
         slot_id,
+        held_until,
         date: s.schedule_date,
       }),
     cancel: (id) => request('/appointments/' + id + '/cancel', 'PATCH'),

@@ -1,5 +1,4 @@
 import { pool } from '../config/database.js'
-import { queueChanged, recordChanged } from '../realtime.js'
 import { timed } from '../middleware/logger.js'
 import { pipeline } from 'node:stream/promises'
 import { randomUUID } from 'node:crypto'
@@ -53,11 +52,6 @@ export async function startConsultation(req, res) {
       return res.status(409).json({ message: 'No confirmed appointment for you today' })
     }
 
-    await db.query(
-      `UPDATE slots_book SET slot_status = 'in_progress'
-       WHERE schedule_id = $1 AND slot_id = $2`,
-      [appointment.schedule_id, appointment.slot_id]
-    )
 
     const consultation = await db.query(
       'INSERT INTO consultations (appointment_id, symptoms) VALUES ($1, $2) RETURNING *',
@@ -65,7 +59,6 @@ export async function startConsultation(req, res) {
     )
 
     await db.query('COMMIT')
-    void queueChanged(req, appointment.schedule_id, doctorId, appointment.patient_id)
     return res.status(201).json(consultation.rows[0])
   } catch {
     if (db) {
@@ -163,15 +156,8 @@ export async function completeConsultation(req, res) {
       "UPDATE appointments SET appointment_status = 'completed' WHERE appointment_id = $1",
       [appointment.appointment_id]
     )
-    await db.query(
-      `UPDATE slots_book SET slot_status = 'completed'
-       WHERE schedule_id = $1 AND slot_id = $2`,
-      [appointment.schedule_id, appointment.slot_id]
-    )
 
     await db.query('COMMIT')
-    void queueChanged(req, appointment.schedule_id, doctorId, appointment.patient_id)
-    recordChanged(req, appointment.patient_id, consultationId)
     return res.sendStatus(204)
   } catch {
     if (db) {
@@ -226,7 +212,6 @@ export async function addPrescription(req, res) {
     )
 
     await db.query('COMMIT')
-    recordChanged(req, appointment.patient_id, consultationId)
     return res.status(201).json(prescription.rows[0])
   } catch {
     if (db) {
@@ -240,7 +225,7 @@ export async function addPrescription(req, res) {
 
 async function checkVisit(db, consultationId, doctorId, lock) {
   const { rows } = await db.query(
-    `SELECT a.appointment_status, a.patient_id
+    `SELECT a.appointment_status
      FROM consultations c
      JOIN appointments a USING (appointment_id)
      JOIN doctor_daily_schedule s USING (schedule_id)
@@ -252,7 +237,6 @@ async function checkVisit(db, consultationId, doctorId, lock) {
   if (rows[0].appointment_status !== 'in_progress') {
     throw new ReportError(409, 'Consultation is closed')
   }
-  return rows[0].patient_id
 }
 
 export async function uploadReport(req, res) {
@@ -262,11 +246,11 @@ export async function uploadReport(req, res) {
   }
   try {
     await checkVisit(pool, id, req.user.id, false)
-    const { patientId, report } = await withReportTransaction(async getDb => {
+    const report = await withReportTransaction(async getDb => {
       await timed('PDF upload', () => receivePdf(req, res, getDb))
       // Lock only after streaming and recheck in case the visit closed meanwhile.
       const db = await getDb()
-      const patientId = await checkVisit(db, id, req.user.id, true)
+      await checkVisit(db, id, req.user.id, true)
       if (res.destroyed) throw new Error('Client disconnected')
       // Keep the required legacy column as an opaque identifier.
       const { rows } = await db.query(
@@ -275,9 +259,8 @@ export async function uploadReport(req, res) {
          RETURNING report_id`,
         [id, randomUUID()]
       )
-      return { patientId, report: rows[0] }
+      return rows[0]
     })
-    recordChanged(req, patientId, id)
     return res.status(201).json(report)
   } catch (error) {
     if (res.destroyed) return

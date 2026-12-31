@@ -1,7 +1,6 @@
-import { useRef, useCallback, useContext, useState } from 'react'
-import { LiveStatus } from '../hooks/LiveUpdates'
+import { useRef, useCallback, useState } from 'react'
 import { day } from '../services/api'
-import { useAction, useData } from '../hooks/useData'
+import { useAction, useData, useVisits } from '../hooks/useData'
 import { Feedback, State, TextField, field } from './Common'
 import dynamic from 'next/dynamic'
 const RecordView = dynamic(
@@ -18,8 +17,7 @@ export function Visits({
   history,
   date,
 }) {
-  const visits = useData(api.visits, 'visits')
-  const statusText = useContext(LiveStatus)
+  const visits = useVisits(api.visits, doctor, history)
   const [specialty, choose] = useState('')
   const [focus, setFocus] = useState(null)
   function show(id) {
@@ -115,17 +113,17 @@ export function Visits({
             <Start
               api={api}
               id={selected.appointment_id}
-              refresh={visits.refresh}
+              refresh={visits.reload}
             />
           ) : (
             <RecordView
               key={selected.consultation_id}
               api={api}
-              live={!doctor && selected.appointment_status === 'in_progress'}
+              updated={!doctor && visits.updated}
               id={selected.consultation_id}
               edit={editing}
               refresh={() => {
-                visits.refresh()
+                visits.reload()
                 back()
               }}
             />
@@ -192,13 +190,8 @@ export function Visits({
           {history ? (
             'Completed consultations, prescriptions and PDF reports.'
           ) : (
-            <span
-              aria-live="polite"
-              className={
-                statusText === 'Live updates connected.' ? 'connected' : ''
-              }
-            >
-              {statusText}
+            <span aria-live="polite">
+              {visits.updated && 'Last updated ' + visits.updated.toLocaleString()}
             </span>
           )}
         </div>
@@ -223,7 +216,7 @@ export function Visits({
           {history
             ? 'Completed visits will appear here.'
             : doctor
-              ? 'New bookings appear here automatically while connected.'
+              ? 'This queue refreshes every four minutes.'
               : 'Choose Find a doctor to book a visit.'}
         </Empty>
       )}
@@ -268,7 +261,7 @@ export function Visits({
                 api={api}
                 visit={v}
                 clinician={byId.get(v.doctor_id)}
-                refresh={visits.refresh}
+                refresh={visits.reload}
                 live={v.schedule_date === date}
               />
             )}
@@ -381,7 +374,7 @@ function PatientActions({ api, visit: v, clinician, refresh, live }) {
   const action = useAction()
   return (
     <div className="inset row">
-      {live && <Queue api={api} v={v} />}
+      {live && <Queue v={v} />}
       <button
         className="danger"
         disabled={action.busy}
@@ -427,28 +420,12 @@ function PatientActions({ api, visit: v, clinician, refresh, live }) {
     </div>
   )
 }
-function Queue({ api, v }) {
-  const slots = useData(
-    useCallback(
-      (signal) => api.slots(v.schedule_id, signal),
-      [api, v.schedule_id],
-    ),
-    'queue:' + v.schedule_id,
-  )
-  const current = slots.data?.find((s) => s.slot_status === 'in_progress')
-  const earlier = slots.data?.filter(
-    (s) => s.slot_id < v.slot_id && s.slot_status === 'booked',
-  ).length
+function Queue({ v }) {
   return (
-    <>
-      <State query={slots} />
-      {slots.data && !slots.error && (
-        <strong aria-live="polite" title={earlier + ' earlier slots waiting'}>
-          {current ? 'Slot ' + current.slot_id : '—'}
-          <small>Now serving</small>
-        </strong>
-      )}
-    </>
+    <strong aria-live="polite" title={v.earlier_waiting + ' earlier slots waiting'}>
+      {v.current_slot ? 'Slot ' + v.current_slot : '\u2014'}
+      <small>Now serving</small>
+    </strong>
   )
 }
 function Start({ api, id, refresh }) {

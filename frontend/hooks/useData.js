@@ -1,10 +1,31 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
-import { useUpdates } from './LiveUpdates'
-export function useData(load, topic) {
+import { watchQueue } from './queue.mjs'
+
+export function useVisits(load, doctor, history) {
+  const [result, save] = useState({})
+  const watcher = useRef()
+  useEffect(() => {
+    const queue = watchQueue(
+      load,
+      patch => save(previous => ({ ...previous, ...patch })),
+      doctor,
+      document,
+      history,
+    )
+    watcher.current = queue
+    return () => queue.dispose()
+  }, [load, doctor, history])
+  return {
+    ...result,
+    refresh: () => watcher.current.refresh(),
+    reload: () => watcher.current.reload(),
+  }
+}
+
+export function useData(load) {
   const [result, save] = useState({ source: null, data: undefined, error: '' })
   const [version, bump] = useState(0)
   const refresh = useCallback(() => bump((n) => n + 1), [])
-  useUpdates(topic, refresh)
   useEffect(() => {
     if (!load) return
     const controller = new AbortController()
@@ -14,10 +35,10 @@ export function useData(load, topic) {
       if (signal.aborted) return
       try {
         const data = await load(signal)
-        if (!signal.aborted) save({ source: load, data, error: '' })
+        if (!signal.aborted) save({ source: load, version, data, error: '' })
       } catch (error) {
         if (!signal.aborted)
-          save({ source: load, data: undefined, error: error.message })
+          save({ source: load, version, data: undefined, error: error.message })
       }
     }
     queueMicrotask(run)
@@ -25,6 +46,7 @@ export function useData(load, topic) {
   }, [load, version])
   const current = load && result.source === load
   return {
+    loading: !current || result.version !== version,
     data: current ? result.data : undefined,
     error: current ? result.error : '',
     refresh,

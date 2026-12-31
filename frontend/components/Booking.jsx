@@ -1,4 +1,4 @@
-import { useState, useCallback } from 'react'
+import { useState, useCallback, useEffect } from 'react'
 import { day, today } from '../services/api'
 import { useData, useAction } from '../hooks/useData'
 import { State, Feedback, DateField } from './Common'
@@ -101,10 +101,9 @@ function Results({ api, query, select }) {
             </strong>
             <button
               className="outline"
-              disabled={!s.available_slots}
               onClick={() => select(s)}
             >
-              {s.available_slots ? 'View slots' : 'Fully booked'}
+              View slots
             </button>
           </article>
         ))}
@@ -114,27 +113,47 @@ function Results({ api, query, select }) {
 }
 function Slots({ api, schedule: s, patientId, booked, back }) {
   const slots = useData(
-    useCallback((signal) => api.slots(s.schedule_id, signal), [api, s]),
+    useCallback(async (signal) => {
+      const start = Date.now()
+      const rows = await api.slots(s.schedule_id, signal)
+      const mine = rows.find(x => x.held_until)
+      const deadline = mine && start + Date.parse(mine.held_until) - Date.parse(mine.server_time)
+      return { rows, mine, deadline }
+    }, [api, s]),
   )
-  const [slot, set] = useState(null)
+  const { rows, mine, deadline } = slots.data || {}
+  const slot = mine?.slot_id
+  const [now, tick] = useState(Date.now)
+  const seconds = Math.max(0, Math.ceil((deadline - now) / 1000))
   const action = useAction()
-  function confirm() {
+  const refresh = slots.refresh
+  const busy = action.busy || slots.loading
+  useEffect(() => {
+    if (!deadline) return
+    function update() {
+      tick(Date.now())
+      if (Date.now() >= deadline) {
+        clearInterval(timer)
+        refresh()
+      }
+    }
+    const timer = setInterval(update, 1000)
+    update()
+    return () => clearInterval(timer)
+  }, [deadline, refresh])
+  function change(task) {
     action.run(async () => {
       try {
-        await api.book(s, slot)
-        booked(
-          'Booked with ' +
-            s.name +
-            ' on ' +
-            day(s.schedule_date) +
-            ' · Slot ' +
-            slot,
-        )
-      } catch (error) {
-        set(null)
-        slots.refresh()
-        throw error
+        await task()
+      } finally {
+        refresh()
       }
+    })
+  }
+  function confirm() {
+    change(async () => {
+      await api.book(s, slot, mine.held_until)
+      booked('Booked with ' + s.name + ' on ' + day(s.schedule_date) + ' / Slot ' + slot)
     })
   }
   return (
@@ -153,19 +172,21 @@ function Slots({ api, schedule: s, patientId, booked, back }) {
           <div className="row">
             <h2>{day(s.schedule_date)}</h2>
             <strong className="available">
-              {slots.data?.filter((x) => x.slot_status === 'available').length}{' '}
+              {rows?.filter((x) => x.slot_status === 'AVAILABLE').length}{' '}
               slots available
             </strong>
           </div>
+          <button className="link" disabled={busy} onClick={refresh}>Refresh slots</button>
           <State query={slots} />
           <div className="slots">
-            {slots.data?.map((x) => (
+            {rows?.map((x) => (
               <button
                 key={x.slot_id}
-                disabled={action.busy || x.slot_status !== 'available'}
-                title={x.slot_status}
+                disabled={busy || x.slot_status !== 'AVAILABLE'}
+                data-state={x.slot_status}
+                title={x.held_until ? 'Reserved by you' : x.slot_status}
                 aria-pressed={slot === x.slot_id}
-                onClick={() => set(x.slot_id)}
+                onClick={() => change(() => api.hold(s.schedule_id, x.slot_id))}
               >
                 {String(x.slot_id).padStart(2, '0')}
               </button>
@@ -173,7 +194,8 @@ function Slots({ api, schedule: s, patientId, booked, back }) {
           </div>
           <div className="legend">
             <span>Available</span>
-            <span>Selected</span>
+            <span>Yours</span>
+            <span>Held</span>
             <span>Booked</span>
           </div>
         </section>
@@ -190,7 +212,16 @@ function Slots({ api, schedule: s, patientId, booked, back }) {
               <strong>{value}</strong>
             </p>
           ))}
-          <button disabled={!slot || action.busy} onClick={confirm}>
+          {mine && (
+            <>
+              <p>Time left <strong>{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</strong></p>
+              <button className="link" disabled={busy || !seconds}
+                onClick={() => change(() => api.release(s.schedule_id, slot, mine.held_until))}>
+                Release reservation
+              </button>
+            </>
+          )}
+          <button disabled={!seconds || busy} onClick={confirm}>
             Confirm appointment
           </button>
           <Feedback action={action} />

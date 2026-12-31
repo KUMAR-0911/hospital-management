@@ -310,8 +310,8 @@ function Edit({ api, s, saved, dismiss }) {
 function LoadBar({ total, used }) {
   return (
     <div className="load-bar">
-      {used} of {total} booked
-      <progress aria-label="Booked slots" value={used} max={total} />
+      {used} of {total} held or booked
+      <progress aria-label="Held or booked slots" value={used} max={total} />
     </div>
   )
 }
@@ -359,7 +359,7 @@ function CapacitySummary({ api, id, date }) {
     useCallback((signal) => api.slots(id, signal), [api, id]),
   )
   const total = slots.data?.length
-  const free = slots.data?.filter((x) => x.slot_status === "available").length
+  const free = slots.data?.filter((x) => x.slot_status === "AVAILABLE").length
   return (
     <section className="directory row">
       <div className="flex items-center gap-3">

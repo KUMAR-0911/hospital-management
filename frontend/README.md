@@ -13,14 +13,15 @@ Use `npm.cmd run build` for a production build and `npm.cmd start` to serve it.
 
 ## Client-side rendering
 
-Next.js serves a static shell. The app loads Careway in the browser with server rendering disabled. The directory and all private data are fetched from the browser. No API connection is needed to build. Sign-in, booking, schedules, appointments and records load on demand. Only appointment screens load Socket.IO. The signed-in views share one doctor directory per session. React state owns the current visit, schedule and booking selections. The useData hook handles fetching and refreshes, and useAction prevents duplicate submissions.
+Next.js serves a static shell. The app loads Careway in the browser with server rendering disabled. The directory and all private data are fetched from the browser. No API connection is needed to build. Sign-in, booking, schedules, appointments and records load on demand. The signed-in views share one doctor directory per session. React state owns the current visit, schedule and booking selections. The useData hook handles fetching and refreshes, and useAction prevents duplicate submissions.
 
 ## Using the portal
 
 - Patients can register on the sign-in screen. An existing admin registers doctors. The backend provisions admins separately.
 - The session is held in memory. Reloading, signing out or reaching the one-hour timeout requires a new login.
 - Dates follow Asia/Kolkata. Doctors create a daily capacity. Admins can find open schedules by date and change capacity or cancel them when the backend allows it.
-- Appointment and queue screens use Socket.IO over WebSocket. Allow WebSocket upgrades at `/socket.io/` on the API host. A change or reconnection refreshes the relevant data through REST. Doctors see patient IDs and should verify identity before starting a visit.
+- Appointment queues fetch immediately and every four minutes while visible. Refresh also runs on returning to an active queue. Patients with no confirmed or ongoing appointments stop polling. Doctors continue polling for new bookings. A failed request leaves the last successful result and timestamp visible. Use Refresh for an immediate check. Visit records also have a manual refresh.
+- Selecting a slot reserves it for five minutes. Reopen the schedule to recover your countdown. Switching slots releases your previous reservation on success. Closing the page leaves the reservation to expire. Run `node --test hooks/queue.test.mjs` from frontend to test polling.
 - Save prescriptions and PDF reports before completing the consultation. Completed visits are read-only.
 
 ## Data and design limits

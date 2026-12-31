@@ -429,3 +429,15 @@
     max-width: 100%;
   }
 }
+
+.portal .slots button:disabled[aria-pressed='true'] {
+  background: var(--primary);
+  color: white;
+  opacity: 1;
+}
+.portal .slots button[data-state='HELD'][aria-pressed='false'],
+.legend span:nth-child(3):before {
+  background: #ffdf99;
+  color: #744400;
+  opacity: 1;
+}
